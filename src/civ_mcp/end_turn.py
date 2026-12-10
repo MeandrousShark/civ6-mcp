@@ -16,6 +16,14 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Passes when a WC vote handler is registered, or one already voted this turn
+# (it removes itself after voting).
+WC_HANDLER_CHECK_LUA = (
+    "print((__civmcp_wc_handler or "
+    "__civmcp_wc_voted_turn == Game.GetCurrentGameTurn()) "
+    f'and "HANDLER_SET" or "NO_HANDLER"); print("{lq.SENTINEL}")'
+)
+
 
 async def _check_mid_turn_diplomacy(
     gs: GameState,
@@ -566,10 +574,9 @@ async def execute_end_turn(gs: GameState) -> str:
             if n_res == 0 and not wc_status.is_in_session:
                 log.info("WC fires this turn with 0 resolutions — auto-proceeding")
             else:
-                handler_lines = await gs.conn.execute_write(
-                    f'print(__civmcp_wc_handler and "HANDLER_SET" or "NO_HANDLER"); '
-                    f'print("{lq.SENTINEL}")'
-                )
+                # The handler removes itself after voting, so also accept a
+                # vote already cast this turn (e.g. end_turn paused afterwards).
+                handler_lines = await gs.conn.execute_write(WC_HANDLER_CHECK_LUA)
                 handler_set = any("HANDLER_SET" in l for l in handler_lines)
                 if not handler_set:
                     return (

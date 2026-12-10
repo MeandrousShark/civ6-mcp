@@ -2,14 +2,36 @@
 
 from __future__ import annotations
 
+import re
+
 from civ_mcp.lua._helpers import (
     SENTINEL,
     _bail,
     _require_feature,
     lua_int,
+    lua_str,
     raise_if_unsupported,
 )
 from civ_mcp.lua.models import CongressProposal, CongressResolution, WorldCongressStatus
+
+
+_TARGET_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _wc_target_literal(value: object) -> str:
+    """Lua literal for a vote target: an integer, or a plain identifier string.
+
+    Non-player resolutions (e.g. a MinorCivBonusType) are matched by their
+    string value in the handler, so names like LOC_MINOR_CIV_RELIGIOUS_TRAIT_NAME
+    must get through. Anything that is not a number or a plain identifier is
+    rejected.
+    """
+    if isinstance(value, str) and _TARGET_NAME_RE.fullmatch(value):
+        try:
+            return str(lua_int(value, "target"))
+        except ValueError:
+            return lua_str(value)
+    return str(lua_int(value, "target"))
 
 
 def build_world_congress_query() -> str:
@@ -223,8 +245,9 @@ def build_register_wc_voter(votes: list[dict] | None = None) -> str:
         votes: Optional list of agent preferences, each dict with keys:
             hash (int) — resolution type hash
             option (int) — 1 for A, 2 for B
-            target (int) — player ID for PlayerType resolutions, or raw value
-                           for non-player targets. The handler resolves this
+            target (int or str) - player ID for PlayerType resolutions, or raw
+                           value (number or identifier string) for non-player
+                           targets. The handler resolves this
                            to the correct 0-based index at runtime.
             votes (int) — max votes to allocate
             If None, handler uses default strategy: spread favor evenly,
@@ -242,7 +265,7 @@ def build_register_wc_voter(votes: list[dict] | None = None) -> str:
             # checked their types — coerce before they reach Lua.
             h = lua_int(v.get("hash", v.get("resolution_hash", 0)), "hash")
             o = lua_int(v.get("option", 1), "option")
-            t = lua_int(v.get("target", v.get("target_index", 0)), "target")
+            t = _wc_target_literal(v.get("target", v.get("target_index", 0)))
             n = lua_int(v.get("votes", v.get("num_votes", 5)), "votes")
             entries.append(f'["{h}"] = {{o={o}, t={t}, v={n}}}')
         prefs_lua = "{" + ", ".join(entries) + "}"
@@ -270,6 +293,7 @@ local function handler()
     local ress = wc:GetResolutions()
     if not ress or #ress == 0 then
         UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {{}})
+        __civmcp_wc_voted_turn = Game.GetCurrentGameTurn()
         __civmcp_wc_votes = nil
         pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
         __civmcp_wc_handler = nil
@@ -283,7 +307,8 @@ local function handler()
         local rHash = res.Type
         local pref = prefs and prefs[tostring(rHash)]
         local option = pref and pref.o or 1
-        local maxWanted = pref and pref.v or maxV
+        -- Resolutions the agent gave no preference for get the free vote only
+        local maxWanted = pref and pref.v or 1
 
         -- Resolve target: pref.t is a player ID (for PlayerType) or raw value
         -- Find the matching 0-based index in PossibleTargets
@@ -336,6 +361,8 @@ local function handler()
 
     UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {{}})
 
+    -- The handler removes itself below; the end_turn gate checks this instead
+    __civmcp_wc_voted_turn = Game.GetCurrentGameTurn()
     __civmcp_wc_votes = nil
     pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
     __civmcp_wc_handler = nil
