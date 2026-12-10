@@ -417,7 +417,11 @@ end
 -- Verify: if stored is still > 0 after zeroing, log it for diagnostics
 local storedAfter = 0
 pcall(function() storedAfter = exp:GetStoredPromotions() end)
-pcall(function() unit:SetDamage(0) end)
+-- SetPromotion skips the engine's promotion heal, so apply it here.
+-- The engine heals EXPERIENCE_PROMOTE_HEALED HP (50), not to full.
+local healRow = GameInfo.GlobalParameters["EXPERIENCE_PROMOTE_HEALED"]
+local heal = (healRow and tonumber(healRow.Value)) or 50
+pcall(function() unit:SetDamage(math.max(0, unit:GetDamage() - heal)) end)
 local promoName = Locale.Lookup(promo.Name)
 print("OK:PROMOTED|" .. promoName .. "|stored:" .. stored .. "->" .. storedAfter)
 print("{SENTINEL}")
