@@ -76,6 +76,8 @@ Periodic checks worth doing regularly. The game doesn't surface most of this pro
 
 ## Strategic Patterns
 
+For Deity-specific benchmarks, IF/THEN triggers, envoy allocation, siege rules and verified game numbers, see `.claude/rules/deity-playbook.md`. Where it and this file disagree, the playbook wins.
+
 ### Moving Civilians
 Before moving a builder, settler, or trader to a new tile, `get_map_area` (radius 2) around the destination is worth the query. Civilians have zero combat strength — a single barbarian scout captures them. The cost of losing a builder (5-7 turns of production + charges) is almost always worse than taking one extra turn to check or escort.
 
@@ -94,18 +96,18 @@ After context compaction, call `get_builder_tasks` again to reconstruct your bui
 Gold and faith sitting idle lose value over time. `purchase_item(city_id, item_type, item_name)` buys units/buildings instantly with gold (or faith via `yield_type="YIELD_FAITH"`). `purchase_tile(city_id, x, y)` buys a specific tile. `patronize_great_person` buys a GP outright. If you're saving, name the item and the turn — otherwise, deploy it.
 
 ### Expansion
-Each city multiplies your districts, yields, and Great Person generation. The gap between a 3-city and 5-city empire by the Medieval era is hard to recover from. If city count is lagging, a settler is typically the highest-impact production choice — more so than most infrastructure in existing cities. Check loyalty before settling: negative-loyalty sites near rivals need a governor assigned immediately via `assign_governor(governor_type, city_id)` or they'll flip.
+Each city multiplies your districts, yields, and Great Person generation. The gap between a 3-city and 5-city empire by the Medieval era is hard to recover from. If city count is lagging, a settler is typically the highest-impact production choice, more so than most infrastructure in existing cities. Capturing cities counts too: on Deity, taking a neighbor who blocks your expansion, or stealing their settlers early, often beats settling. Check loyalty before settling: negative-loyalty sites near rivals need a governor assigned immediately via `assign_governor(governor_type, city_id)` or they'll flip.
 
 ### Growth
 Stagnant cities fall behind exponentially. If any city has food surplus ≤ 0, that's worth fixing this turn (Farm, Granary, domestic Trade Route, or `set_city_focus(city_id, "FOOD")`). Turns-to-growth over 15 is a signal the city needs food infrastructure.
 
 ### Exploration
-You can't settle what you can't see, and you can't counter threats you don't know exist. A scout set to `automate` is one of the best investments in the early game. If a scout is lost or stuck, replacing it early keeps the information flow going.
+You can't settle what you can't see, and you can't counter threats you don't know exist. Drive scouts manually rather than with `automate` (auto-explore walks them into barb camps and stalls when foreign units are in sight). If a scout is lost or stuck, replacing it early keeps the information flow going.
 
 ### Diplomacy
-Diplomacy generates yield: each alliance +1 favor/turn per alliance level, each suzerainty +1 favor/turn. Government tier also gives favor. This compounds. Friendships don't give favor directly but enable alliances (which do). Delegations (25g) are cheap on first meeting. Friendships open up when a civ is Friendly. Alliances require friendship (30+ turns) and Diplomatic Service civic. Embassies are available once Writing is researched.
+Diplomacy generates yield: each alliance +1 favor/turn, each suzerainty +1 favor/turn. Government tier also gives favor (+0/1/2/3/4 by tier). This compounds. Friendships don't give favor directly but enable alliances (which do). Delegations (25g) are cheap on first meeting. Friendships open up when a civ is Friendly. Alliances require declared friendship and the Civil Service civic (both sides). Resident Embassies require the Diplomatic Service civic (50g); delegations stop being available once you have it.
 
-If favor is accumulating above 100 with no World Congress imminent, it's worth thinking about whether it could be better deployed in trade or alliance building.
+Favor sells for gold. Early in the game, before World Congress votes matter to you, sell spare favor to AIs for gold or GPT via `propose_trade` (test first). Later, if favor is accumulating above 100 with no World Congress imminent, trade it or use it for alliances.
 
 ### War Declaration
 War declarations take effect for diplomacy immediately but the **combat engine does not sync until the next turn**. After declaring war via `send_diplomatic_action`, units cannot attack the new enemy until the following turn. Plan accordingly: declare war on turn N, position units adjacent to targets, then attack on turn N+1. Do not reload or retry if attacks return `NO_ENEMY` on the declaration turn — this is expected behavior.
@@ -117,22 +119,22 @@ During war, keeping a military unit garrisoned in or near each city is worth the
 Check rival military strength in `get_diplomacy` periodically. A neighbor at 2x+ your strength who isn't a friend or ally is a risk worth taking seriously. Minimum useful peacetime: 1 garrison per city plus a mobile unit. Units become progressively weaker relative to rivals if not upgraded (Slinger→Archer with Archery, Warrior→Swordsman with Iron Working) — use `upgrade_unit`.
 
 ### Barbarian Camps
-Camps upgrade with the era — an Ancient-era camp spawns Warriors; the same camp in the Medieval era spawns Man-at-Arms. Clearing a camp within a few turns of finding it is almost always easier than fighting the units it produces over many turns.
+Camps spawn stronger units as the barbarians tech up over the game. Clearing a camp within a few turns of finding it is almost always easier than fighting the units it produces over many turns.
 
 ### Religion
 Religious victory is the easiest win condition to miss because it produces no notifications and unfolds slowly. `get_religion_spread` shows the picture. If a rival religion reaches majority in most civs, the window for a response narrows quickly. Religious units bought from a city carry **that city's majority religion** — buy them from cities where your own religion is majority, not a converted city.
 
-To found a religion: build a Holy Site → earn a Great Prophet → `get_religion_beliefs()` to see available beliefs → `found_religion(name, beliefs)`. The Great Prophet pool fills early (roughly half the major civs).
+To found a religion: build a Holy Site → earn a Great Prophet → `get_religion_beliefs()` to see available beliefs → `found_religion(name, beliefs)`. The Great Prophet count is fixed by map size (Duel 2, Tiny 3, Small 4, Standard 5, Large 6, Huge 7) and fills early.
 
-Trade routes spread the origin city's religion to the destination — worth factoring into routing decisions if conversion pressure is a concern.
+Trade routes carry religious pressure both ways (full strength to the destination, half back to the origin). Worth factoring into routing decisions if conversion pressure is a concern.
 
 ### Victory Path Viability
 Some paths close. It's worth checking periodically via `get_victory_progress`:
 
-- **Science**: Campuses → Universities → Spaceport → 4 space projects. Research Alliances and Great Scientists accelerate.
+- **Science**: Campuses → Universities → Spaceport → Earth Satellite, Moon Landing, Mars Colony, Exoplanet Expedition, then the ship's travel time. Research Alliances and Great Scientists accelerate.
 - **Culture**: Tourism (offense) vs rival domestic tourists (defense). Theater Squares, Great Works, Wonders, Open Borders (+25%), Trade Routes (+25%). Late-game: National Parks, Rock Bands, Seaside Resorts.
-- **Religious**: Requires a founded religion (Great Prophet pool fills early). Missionaries spread; Apostles fight theological combat (killing = 250 pressure in 10-tile radius). Buy religious units only from cities where your religion is majority.
-- **Diplomatic**: 20 DVP. World Congress resolutions, scored competitions, wonders. Favor from government tier, alliances, suzerainties. If a DVP-stripping resolution targets you, vote Option B on yourself (net 0 vs -2).
+- **Religious**: Requires a founded religion (Great Prophet pool fills early). Missionaries spread; Apostles fight theological combat (a kill = 250 pressure within 6 tiles). Buy religious units only from cities where your religion is majority.
+- **Diplomatic**: 20 DVP. World Congress resolutions, scored competitions, wonders. Favor from government tier, alliances, suzerainties. Voting on the winning side of a resolution gives +1 DVP. If the AI bloc will strip your DVP and you can't outvote it, vote Option B on yourself too: -2 +1 = net -1 instead of -2.
 
 ## Combat Quick Reference
 
@@ -140,13 +142,24 @@ Some paths close. It's worth checking periodically via `get_victory_progress`:
 |------|----|----|-------|
 | Warrior | 20 | — | — |
 | Slinger | 5 | 15 | 1 |
-| Archer | 25 | 25 | 2 |
-| Barbarian Warrior | 20 | — | — |
+| Archer | 15 | 25 | 2 |
+| Spearman | 25 | - | - |
+| Swordsman | 35 | - | - |
+| Horseman | 36 | - | - |
+| Heavy Chariot | 28 | - | - |
+| Catapult | 25 | 35 (bombard) | 2 |
+| Scout | 10 | - | - |
+| Barbarian Warrior | 20 | - | - |
+
+Mods can change these (e.g. a modded unique unit); `get_units` shows live stats.
 
 - Ranged attacks don't take damage; melee attacks do
 - Forests/mountains block ranged LOS — targets with blocked LOS are filtered from `get_units` attack lists
-- Fortified units: +4 defense, heal each turn
-- Combat estimates include promotion CS bonuses, flanking (+2 per adjacent friendly to defender), support (+2 per defender's adjacent friendly), and forest/jungle defense (+3)
+- Fortified units: +3 defense after one turn, +6 after two; they heal each turn
+- Terrain: hills +3, woods/rainforest +3, defending across a river +5, marsh/floodplains -2
+- Flanking (+2 per extra adjacent friendly melee unit, melee attacks) and support (+2 per adjacent friendly when defending vs melee) only apply to a player with the Military Tradition civic
+- Damage averages 30 at even CS (range 24-36), times e^(0.04 x CS diff): +10 CS is about 1.5x, -10 about 0.67x. The Deity AI has a hidden combat bonus the estimate doesn't include, so leave a margin
+- Combat estimates include promotion CS bonuses, fortify, terrain, river, flanking and support
 
 ## Unit Actions Reference
 
@@ -154,7 +167,7 @@ Some paths close. It's worth checking periodically via `get_victory_progress`:
 |--------|--------|-------|
 | `move` | Move to tile | target_x, target_y required |
 | `attack` | Attack enemy | Shows damage estimate; melee/ranged auto-detected |
-| `fortify` | +4 defense, heals | Military only |
+| `fortify` | +3/+6 defense, heals | Military only |
 | `heal` | Fortify until full HP | Auto-wakes at full HP |
 | `alert` | Sleep, wake on enemy | Sentry use |
 | `sleep` | Sleep indefinitely | Manual wake required |
@@ -207,8 +220,8 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 **Proactive:**
 - `send_diplomatic_action(action="DIPLOMATIC_DELEGATION")` — 25g, worth sending on first meeting
 - `send_diplomatic_action(action="DECLARE_FRIENDSHIP")` — requires Friendly status
-- `send_diplomatic_action(action="RESIDENT_EMBASSY")` — requires Writing tech
-- `form_alliance(player_id, type)` — types: MILITARY/RESEARCH/CULTURAL/ECONOMIC/RELIGIOUS; requires friendship 30t + Diplomatic Service civic
+- `send_diplomatic_action(action="RESIDENT_EMBASSY")` - requires the Diplomatic Service civic, 50g
+- `form_alliance(player_id, type)` — types: MILITARY/RESEARCH/CULTURAL/ECONOMIC/RELIGIOUS; requires declared friendship + Civil Service civic (both sides)
 - `propose_trade(player_id, ...)` — trade gold/GPT/resources/favor/open borders/cities. Use `mode="test"` first to see the AI's counter-offer without committing, then `mode="send"` to finalize. Cities use `city_id` from `get_trade_options`.
 - `propose_peace(player_id)` — white peace; 10t war cooldown required
 - `get_trade_options(other_player_id)` — see what a civ has available to trade (gold, resources, favor, cities, agreements)
@@ -218,9 +231,9 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 **Espionage:** `get_spies` → `spy_action(spy_id, action, ...)`. Actions: `travel` to a city first, then run operations (steal tech, neutralize governors, etc.). Offensive missions only work after the spy arrives.
 
-**City-states:** `get_city_states` → `send_envoy`. Suzerainty = +1 favor/turn. Types: Scientific/Industrial/Trade/Cultural/Religious/Militaristic.
+**City-states:** `get_city_states` → `send_envoy`. Suzerainty = +1 favor/turn. Types: Scientific/Industrial/Trade/Cultural/Religious/Militaristic. Envoy bonuses and allocation rules are in `.claude/rules/deity-playbook.md`.
 
-**Diplomatic Favor:** earned from government tier (base +1, scales with tier), alliances (+1/t per level), suzerainties (+1/t). Spend in World Congress for Diplomatic Victory Points.
+**Diplomatic Favor:** earned from government tier (+0/1/2/3/4), alliances (+1/t each), suzerainties (+1/t). Spend in World Congress for Diplomatic Victory Points.
 
 ## Production & Research
 
@@ -240,10 +253,13 @@ Use `get_district_advisor(city_id, district_type)` for ranked tiles. Then `set_c
 |----------|------------------|
 | Campus | +1 per mountain, +1 per 2 jungles, +2 geothermal/reef |
 | Holy Site | +1 per mountain, +1 per 2 forests, +2 natural wonder |
-| Industrial Zone | +1 per mine/quarry, +2 aqueduct |
+| Industrial Zone | +2 per Aqueduct/Bath/Dam/Canal, +1 per quarry, +1 per strategic resource, +1 per 2 mines, +1 per 2 lumber mills |
 | Commercial Hub | +2 adjacent river, +2 harbor |
-| Theater Square | +1 per wonder, +2 Entertainment Complex |
+| Harbor | +2 city center, +1 per sea resource |
+| Theater Square | +2 per wonder, +2 Entertainment Complex/Water Park |
 | Encampment | cannot be adjacent to city center |
+
+Campus, Holy Site, Theater Square, Commercial Hub, Harbor and Industrial Zone also get +1 per 2 adjacent districts and +1 from an adjacent Government Plaza. District cost is locked when you place it, so place districts as soon as they unlock.
 
 ## Trade Routes
 
@@ -251,7 +267,7 @@ Use `get_district_advisor(city_id, district_type)` for ranked tiles. Then `set_c
 - `get_trade_destinations(unit_id)` → available destinations
 - `unit_action(action='trade_route', target_x, target_y)` → start route
 - Domestic routes: food + production to new cities. International: gold.
-- Capacity: 1 from Foreign Trade civic, +1 per Market/Lighthouse
+- Capacity: 1 from Foreign Trade civic, +1 per city with a Market or Lighthouse (max +1 per city; the district alone gives none)
 - Idle routes are free yields going uncollected
 
 ## Great People
@@ -277,15 +293,15 @@ WC fires synchronously inside `end_turn()` — register votes **before** calling
 
 - `hash`: from `get_world_congress`; `option`: 1=A / 2=B; `target`: player_id resolved to list index at runtime; `votes`: max to spend
 - 1 free vote per resolution (costs nothing — worth casting)
-- Extra votes cost 6/18/36/60/90/126... cumulative favor
-- Keeping 50-100 favor in reserve between sessions provides flexibility for the next session
+- Extra votes cost escalating favor; `get_world_congress` shows the actual costs
+- Once WC votes matter to your plan, keeping 50-100 favor in reserve between sessions provides flexibility
 - DVP resolutions: read what each option actually awards before voting. Concentrate favor on the single most impactful resolution rather than spreading thin. Verify your vote blocks the rival, not accidentally helps them
 
 ## Victory Conditions
 
 | Victory | Win Condition | Monitor Via |
 |---------|---------------|-------------|
-| Science | 4 space projects complete | `get_victory_progress` |
+| Science | 4 space projects, then the Exoplanet ship arrives | `get_victory_progress` |
 | Domination | Own all rival original capitals | military strength in `get_diplomacy` |
 | Culture | Foreign tourists > every civ's domestic | tourism in `get_victory_progress` |
 | Religious | Your religion majority in ALL civs | `get_religion_spread` regularly |
