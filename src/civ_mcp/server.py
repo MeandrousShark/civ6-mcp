@@ -1628,7 +1628,8 @@ async def send_diplomatic_action(
                 DECLARE_TERRITORIAL_WAR
 
     Delegations cost 25 gold and can be rejected if the civ dislikes you.
-    Embassies require Writing tech. Use get_diplomacy to see available actions.
+    Resident embassies require the Diplomatic Service civic and cost 50 gold.
+    Use get_diplomacy to see available actions.
     Surprise war is always available if not allied/friends. Other war types
     (casus belli) require specific civics and conditions.
     """
@@ -1651,7 +1652,7 @@ async def form_alliance(
         other_player_id: The player ID (from get_diplomacy output)
         alliance_type: One of: MILITARY, RESEARCH, CULTURAL, ECONOMIC, RELIGIOUS
 
-    Requires declared friendship and Diplomatic Service civic.
+    Requires declared friendship and Civil Service civic.
     Use get_trade_options to check alliance eligibility first.
     """
     gs = _get_game(ctx)

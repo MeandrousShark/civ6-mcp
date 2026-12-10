@@ -1020,7 +1020,7 @@ def narrate_deal_options(opts: lq.DealOptions) -> str:
         )
     else:
         lines.append(
-            "  Alliance: not eligible (requires declared friendship + Diplomatic Service civic)"
+            "  Alliance: not eligible (requires declared friendship + Civil Service civic)"
         )
     return "\n".join(lines)
 

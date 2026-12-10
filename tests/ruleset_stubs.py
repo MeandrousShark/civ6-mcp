@@ -259,6 +259,7 @@ local tables = {
         {CivicType = "CIVIC_STATE_WORKFORCE", Name = "State Workforce", EraType = "ERA_ANCIENT"},
         {CivicType = "CIVIC_DIPLOMATIC_SERVICE", Name = "Diplomatic Service", EraType = "ERA_RENAISSANCE"},
         {CivicType = "CIVIC_NATIONALISM", Name = "Nationalism", EraType = "ERA_INDUSTRIAL"},
+        {CivicType = "CIVIC_CIVIL_SERVICE", Name = "Civil Service", EraType = "ERA_CLASSICAL"},
     }),
     CivicPrereqs = gi("CivicPrereqs", "Civic", {
         {Civic = "CIVIC_CRAFTSMANSHIP", PrereqCivic = "CIVIC_CODE_OF_LAWS"},
@@ -506,8 +507,8 @@ local function player(id, isMajor)
             GetTurnsLeftOnCurrentCivic = function() return 6 end,
             GetCultureCost = function() return 40 end,
             GetCulturalProgress = function() return 20 end,
-            -- Code of Laws and Diplomatic Service are complete.
-            HasCivic = function(_, idx) return idx == 0 or idx == 3 end,
+            -- Code of Laws, Diplomatic Service and Civil Service are complete.
+            HasCivic = function(_, idx) return idx == 0 or idx == 3 or idx == 5 end,
             HasBoostBeenTriggered = function() return false end,
             GetNumPolicySlots = function() return 1 end,
             GetSlotPolicy = function() return 0 end,

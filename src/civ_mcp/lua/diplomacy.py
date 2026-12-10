@@ -548,12 +548,12 @@ if not hasOB then pcall(function() hasOB = pDiplo:GetVisibilityOn(target) >= 2 e
 print("OB|" .. (hasOB and "1" or "0"))
 local ai = Players[target]:GetDiplomaticAI()
 local stateIdx = ai:GetDiplomaticStateIndex(me)
-local hasDiploService = false
+local hasCivilService = false
 pcall(function()
-    local civic = GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"]
-    if civic then hasDiploService = Players[me]:GetCulture():HasCivic(civic.Index) end
+    local civic = GameInfo.Civics["CIVIC_CIVIL_SERVICE"]
+    if civic then hasCivilService = Players[me]:GetCulture():HasCivic(civic.Index) end
 end)
-local allianceEligible = (stateIdx == 1 and hasDiploService)
+local allianceEligible = (stateIdx == 1 and hasCivilService)
 local currentAlliance = ""
 if stateIdx == 0 then
     local ok3, aType = pcall(function() return pDiplo:GetAllianceType(target) end)
@@ -1018,12 +1018,12 @@ local ai = Players[target]:GetDiplomaticAI()
 local stateIdx = ai:GetDiplomaticStateIndex(me)
 if stateIdx == 0 then {_bail("ERR:ALREADY_ALLIED|Already in an alliance")} end
 if stateIdx ~= 1 then {_bail("ERR:NOT_FRIENDS|Must be declared friends first")} end
-local hasDiploService = false
+local hasCivilService = false
 pcall(function()
-    local civic = GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"]
-    if civic then hasDiploService = Players[me]:GetCulture():HasCivic(civic.Index) end
+    local civic = GameInfo.Civics["CIVIC_CIVIL_SERVICE"]
+    if civic then hasCivilService = Players[me]:GetCulture():HasCivic(civic.Index) end
 end)
-if not hasDiploService then {_bail("ERR:NO_CIVIC|Diplomatic Service civic required for alliances")} end
+if not hasCivilService then {_bail("ERR:NO_CIVIC|Civil Service civic required for alliances")} end
 local name = Locale.Lookup(PlayerConfigurations[target]:GetCivilizationShortDescription())
 if not DealManager.HasPendingDeal(me, target) then
     DealManager.ClearWorkingDeal(DealDirection.OUTGOING, me, target)
