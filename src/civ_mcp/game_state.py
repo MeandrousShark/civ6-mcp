@@ -313,6 +313,43 @@ class GameState:
                 log.debug("Post-move visibility diff failed", exc_info=True)
         return result
 
+    async def _poll_attack_followup(
+        self,
+        target_x: int,
+        target_y: int,
+        local_id: int,
+        *,
+        attacker_index: int | None = None,
+        pre_enemy_hp: int | None = None,
+        pre_my_hp: int | None = None,
+        origin: tuple[int, int] | None = None,
+    ) -> tuple[list[str], bool]:
+        """Re-read the target tile until combat shows up, up to ~1s.
+
+        Returns (followup lines, resolved). Resolved means the attacker's HP
+        or tile changed, the attacker is gone, the target is gone, or the
+        target's HP changed.
+        """
+        followup: list[str] = []
+        waited = 0.0
+        while True:
+            try:
+                lines = await self.conn.execute_write(
+                    lq.build_attack_followup_query(target_x, target_y, attacker_index)
+                )
+                if lines:
+                    followup = lines
+                    if _attack_resolved(
+                        followup, local_id, pre_enemy_hp, pre_my_hp, origin
+                    ):
+                        return followup, True
+            except Exception as e:
+                log.debug("Attack followup read failed: %s", e)
+            if waited >= _ATTACK_POLL_MAX:
+                return followup, False
+            await asyncio.sleep(_ATTACK_POLL_STEP)
+            waited += _ATTACK_POLL_STEP
+
     async def attack_unit(self, unit_index: int, target_x: int, target_y: int) -> str:
         # Pre-attack: dismiss any blocking popups that would silently eat the attack
         try:
@@ -333,31 +370,32 @@ class GameState:
         lua = lq.build_attack_unit(unit_index, target_x, target_y)
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
-        # Combat followup: the game engine processes combat asynchronously
-        # after RequestOperation.  Lua state within the same turn frame
-        # does NOT reflect post-combat HP regardless of how long we wait.
-        # Strategy: use the combat estimate as authoritative damage source
-        # and only query the tile to detect if the target was eliminated.
+        # Combat followup: the engine resolves combat asynchronously after
+        # RequestOperation, so the attack call's own HP values are pre-combat.
+        # Poll a separate read until the attacker or target changes.
         is_melee = result.startswith("MELEE_ATTACK")
         is_air = result.startswith("AIR_ATTACK")
         if result.startswith("RANGE_ATTACK") or is_melee or is_air:
             pre_hp = _extract_pre_hp(result)
+            pre_my_hp = _extract_attacker_hp(result)
+            origin = _extract_origin(result)
             est_dmg = est.est_damage_to_defender if est else None
             local_id = self._local_player_id
 
-            # Brief delay then check if target still exists on the tile
-            await asyncio.sleep(0.3 if not is_melee else 0.5)
-            followup: list[str] = []
-            try:
-                followup = await self.conn.execute_write(
-                    lq.build_attack_followup_query(target_x, target_y)
-                )
-            except Exception as e:
-                log.debug("Attack followup read failed: %s", e)
+            followup, resolved = await self._poll_attack_followup(
+                target_x,
+                target_y,
+                local_id,
+                attacker_index=unit_index,
+                pre_enemy_hp=pre_hp,
+                pre_my_hp=pre_my_hp,
+                origin=origin,
+            )
 
             try:
                 followup_str = _format_attack_followup(followup, local_id)
                 city_def = _extract_city_defense(followup)
+                attacker = _parse_attacker(followup)
 
                 # Check if target was eliminated (no enemy units on tile)
                 enemy_units = [
@@ -365,25 +403,32 @@ class GameState:
                     for l in followup
                     if l.startswith("UNIT|") and f"owner:{local_id}" not in l
                 ]
-                eliminated = not enemy_units
+                eliminated = bool(followup) and not enemy_units
 
-                # Build damage report from estimate (authoritative) or followup
+                # Build damage report from the real readback or, if combat
+                # never showed up in the poll window, the estimate
                 post_hp = _extract_post_hp(followup, local_id)
                 damage_info = ""
                 if eliminated and pre_hp is not None:
                     damage_info = f"|damage dealt:{pre_hp} (killed)"
                     followup_str = "Target eliminated"
                 elif pre_hp is not None and post_hp is not None and post_hp < pre_hp:
-                    # Followup reflects real change (can happen for city attacks)
                     damage_info = f"|damage dealt:{pre_hp - post_hp}"
                 elif est_dmg and est_dmg > 0 and pre_hp is not None:
-                    # Followup stale — use estimate as best available
+                    # No change observed, use estimate as best available
                     capped_dmg = min(est_dmg, pre_hp)
                     est_post = pre_hp - capped_dmg
                     damage_info = f"|est damage dealt:~{capped_dmg}"
                     followup_str = (
                         f"~{est_post}/{pre_hp} (estimate — verify with get_units)"
                     )
+
+                if is_melee:
+                    result = _fill_melee_readback(
+                        result, resolved, eliminated, post_hp, attacker, origin
+                    )
+                elif attacker is not None:
+                    damage_info += _attacker_status(attacker)
 
                 if city_def:
                     w_hp, w_max, g_hp, g_max = city_def
@@ -403,21 +448,20 @@ class GameState:
         result = _action_result(lines)
         if result.startswith("CITY_RANGE_ATTACK"):
             pre_hp = _extract_pre_hp(result)
-            await asyncio.sleep(0.3)
-            followup: list[str] = []
+            local_id = self._local_player_id
+            followup, _ = await self._poll_attack_followup(
+                target_x,
+                target_y,
+                local_id,
+                pre_enemy_hp=pre_hp,
+            )
             try:
-                followup = await self.conn.execute_write(
-                    lq.build_attack_followup_query(target_x, target_y)
-                )
-            except Exception:
-                followup = []
-            try:
-                followup_str = _format_attack_followup(followup)
-                post_hp = _extract_post_hp(followup)
+                followup_str = _format_attack_followup(followup, local_id)
+                post_hp = _extract_post_hp(followup, local_id)
                 damage_info = ""
                 if pre_hp is not None and post_hp is not None and post_hp < pre_hp:
                     damage_info = f"|damage dealt:{pre_hp - post_hp}"
-                elif not any(l.startswith("UNIT|") for l in followup):
+                elif followup and not any(l.startswith("UNIT|") for l in followup):
                     if pre_hp is not None:
                         damage_info = f"|damage dealt:{pre_hp} (killed)"
                     followup_str = "Target eliminated"
@@ -1748,6 +1792,102 @@ def _action_result(lines: list[str]) -> str:
             return f"Error: {line[4:]}"
     # No OK/ERR found — return all lines for debugging
     return "\n".join(lines)
+
+
+_ATTACK_POLL_STEP = 0.25
+_ATTACK_POLL_MAX = 1.0
+
+
+def _extract_attacker_hp(result: str) -> int | None:
+    """Attacker HP before the attack, from the attack result line."""
+    m = re.search(r"(?:your|bomber) HP:(\d+)", result)
+    return int(m.group(1)) if m else None
+
+
+def _extract_origin(result: str) -> tuple[int, int] | None:
+    m = re.search(r"from:(-?\d+),(-?\d+)", result)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _parse_attacker(
+    followup: list[str],
+) -> tuple[int, int, tuple[int, int]] | str | None:
+    """ATTACKER line -> (hp, max_hp, (x, y)), "gone", or None if not read."""
+    for line in followup:
+        if line.startswith("ATTACKER|"):
+            parts = line.split("|")
+            if parts[1] == "GONE":
+                return "gone"
+            try:
+                hp, mx = parts[1].split("/")
+                x, y = parts[2].split(",")
+                return int(hp), int(mx), (int(x), int(y))
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def _attack_resolved(
+    followup: list[str],
+    attacker_owner: int,
+    pre_enemy_hp: int | None,
+    pre_my_hp: int | None,
+    origin: tuple[int, int] | None,
+) -> bool:
+    """True once the followup shows the combat's effect."""
+    attacker = _parse_attacker(followup)
+    if attacker == "gone":
+        return True
+    if isinstance(attacker, tuple):
+        hp, _, pos = attacker
+        if (pre_my_hp is not None and hp != pre_my_hp) or (
+            origin is not None and pos != origin
+        ):
+            return True
+    enemy_units = [
+        l
+        for l in followup
+        if l.startswith("UNIT|") and f"owner:{attacker_owner}" not in l
+    ]
+    if not enemy_units:
+        return True
+    post_hp = _extract_post_hp(followup, attacker_owner)
+    return pre_enemy_hp is not None and post_hp is not None and post_hp != pre_enemy_hp
+
+
+def _attacker_status(attacker: tuple[int, int, tuple[int, int]] | str) -> str:
+    if isinstance(attacker, str):
+        return "|your unit is gone (killed)"
+    return f"|your HP now:{attacker[0]}/{attacker[1]}"
+
+
+def _fill_melee_readback(
+    result: str,
+    resolved: bool,
+    eliminated: bool,
+    post_hp: int | None,
+    attacker: tuple[int, int, tuple[int, int]] | str | None,
+    origin: tuple[int, int] | None,
+) -> str:
+    """Replace the melee line's '?' placeholders with the polled outcome."""
+
+    def enemy_text(m: re.Match[str]) -> str:
+        if eliminated:
+            return m.group(1) + "KILLED"
+        if resolved and post_hp is not None:
+            return f"{m.group(1)}{post_hp}/{m.group(2)}"
+        return m.group(1) + "unconfirmed"
+
+    if attacker == "gone":
+        mine = "DEAD"
+    elif isinstance(attacker, tuple):
+        mine = str(attacker[0])
+        if origin is not None and attacker[2] != origin:
+            mine += f" (moved to {attacker[2][0]},{attacker[2][1]})"
+    else:
+        mine = "unconfirmed"
+    result = re.sub(r"(enemy HP:\d+ -> )\?/(\d+)", enemy_text, result)
+    return re.sub(r"(your HP:\d+ -> )\?", lambda m: m.group(1) + mine, result)
 
 
 def _format_attack_followup(lines: list[str], attacker_owner: int = 0) -> str:

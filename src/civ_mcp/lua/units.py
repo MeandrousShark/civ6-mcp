@@ -368,7 +368,7 @@ if isRanged then
     local canRanged = UnitManager.CanStartOperation(unit, UnitOperationTypes.RANGE_ATTACK, nil, losParams)
     if canRanged then
         UnitManager.RequestOperation(unit, UnitOperationTypes.RANGE_ATTACK, params)
-        print("OK:RANGE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist)
+        print("OK:RANGE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. "|from:" .. ux .. "," .. uy)
         print("{SENTINEL}"); return
     elseif dist <= 1 then
         -- Ranged failed at melee range: fall through to melee attack below
@@ -385,7 +385,7 @@ if isAir then
         {_bail_lua('"ERR:OUT_OF_RANGE|Target at distance " .. dist .. " but air range is " .. rng .. ". Rebase closer first."')}
     end
     UnitManager.RequestOperation(unit, UnitOperationTypes.AIR_ATTACK, params)
-    print("OK:AIR_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|bomber HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist)
+    print("OK:AIR_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|bomber HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. "|from:" .. ux .. "," .. uy)
 else
     -- Melee: let CanStartOperation be the authority on adjacency/validity.
     -- Map.GetPlotDistance can misreport distance on offset hex grids, so we
@@ -405,36 +405,29 @@ else
         {_bail_lua('"ERR:ATTACK_BLOCKED|Cannot attack " .. enemyName .. " at ({target_x},{target_y}) (map dist=" .. dist .. "). Unit not adjacent or blocked by popup/diplomacy."')}
     end
     UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params)
-    -- Verify unit reached adjacency (MOVE_TO resolves synchronously for movement)
+    -- Verify unit reached adjacency (MOVE_TO resolves synchronously for movement).
+    -- "from" below is this post-move tile, so a later position change means the
+    -- combat itself moved the unit.
     local newX, newY = unit:GetX(), unit:GetY()
     local newDist = Map.GetPlotDistance(newX, newY, {target_x}, {target_y})
     if newDist > 1 then
         print("ERR:STOPPED_SHORT|Unit moved to (" .. newX .. "," .. newY .. ") but could not reach target at ({target_x},{target_y}) — " .. newDist .. " tiles away. Movement exhausted by terrain. Try again next turn from closer position.")
         print("{SENTINEL}"); return
     end
-    -- Try to read post-combat state (may fail if units moved/died)
-    local myAfterHP = myHP
-    local ok1, _ = pcall(function() myAfterHP = unit:GetMaxDamage() - unit:GetDamage() end)
-    local enemyAfterHP = 0
-    local enemyAlive = false
-    local ok2, _ = pcall(function()
-        local d = enemy:GetDamage()
-        if d ~= nil then enemyAfterHP = enemy:GetMaxDamage() - d; enemyAlive = true end
-    end)
+    -- Combat resolves asynchronously: same-frame HP reads are pre-combat, so
+    -- the post-combat values stay "?" here and are filled in by the caller.
     local report = "OK:MELEE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})"
-    if enemyAlive then
-        report = report .. "|enemy HP:" .. enemyHP .. " -> " .. enemyAfterHP .. "/" .. enemyMaxHP
-    else
-        report = report .. "|enemy HP:" .. enemyHP .. " -> KILLED"
-    end
-    report = report .. "|your HP:" .. myHP .. " -> " .. myAfterHP .. " CS:" .. myCS
+    report = report .. "|enemy HP:" .. enemyHP .. " -> ?/" .. enemyMaxHP
+    report = report .. "|your HP:" .. myHP .. " -> ? CS:" .. myCS .. "|from:" .. newX .. "," .. newY
     print(report)
 end
 print("{SENTINEL}")
 """
 
 
-def build_attack_followup_query(target_x: int, target_y: int) -> str:
+def build_attack_followup_query(
+    target_x: int, target_y: int, attacker_index: int | None = None
+) -> str:
     """InGame context: get actual HP of units at target tile after combat.
 
     Also checks for city defenses (walls/garrison) at the target — when
@@ -443,8 +436,21 @@ def build_attack_followup_query(target_x: int, target_y: int) -> str:
 
     Runs in InGame context because enemy city district APIs
     (GetDistricts, GetMaxDamage) are not available in GameCore.
+
+    With ``attacker_index`` it also prints ``ATTACKER|hp/max|x,y`` (or
+    ``ATTACKER|GONE``) so callers can see the attacker's real outcome.
     """
-    return f"""
+    attacker_block = ""
+    if attacker_index is not None:
+        attacker_block = f"""
+local au = UnitManager.GetUnit(Game.GetLocalPlayer(), {int(attacker_index)})
+if au then
+    print("ATTACKER|" .. (au:GetMaxDamage() - au:GetDamage()) .. "/" .. au:GetMaxDamage() .. "|" .. au:GetX() .. "," .. au:GetY())
+else
+    print("ATTACKER|GONE")
+end
+"""
+    return f"""{attacker_block}
 local found = false
 for i = 0, 63 do
     if Players[i] and Players[i]:IsAlive() then
