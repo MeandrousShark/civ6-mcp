@@ -1506,6 +1506,8 @@ class GameState:
                     turns_to_grow=c.turns_to_grow,
                     loyalty=c.loyalty,
                     loyalty_per_turn=c.loyalty_per_turn,
+                    x=c.x,
+                    y=c.y,
                 )
                 for c in cities
             },
@@ -1516,7 +1518,9 @@ class GameState:
 
     @staticmethod
     def _diff_snapshots(
-        before: lq.TurnSnapshot, after: lq.TurnSnapshot
+        before: lq.TurnSnapshot,
+        after: lq.TurnSnapshot,
+        threats: list[lq.ThreatInfo] | None = None,
     ) -> list[lq.TurnEvent]:
         """Compare two snapshots and generate events."""
         events: list[lq.TurnEvent] = []
@@ -1524,6 +1528,43 @@ class GameState:
         # --- Unit events ---
         for uid, ub in before.units.items():
             if uid not in after.units:
+                if ub.unit_type == "UNIT_SETTLER":
+                    city = next(
+                        (
+                            c
+                            for c in (*after.cities.values(), *before.cities.values())
+                            if (c.x, c.y) == (ub.x, ub.y)
+                        ),
+                        None,
+                    )
+                    if city is not None:
+                        events.append(
+                            lq.TurnEvent(
+                                priority=3,
+                                category="unit",
+                                message=f"Your {ub.name} ({ub.unit_type}) founded {city.name} at ({ub.x},{ub.y}).",
+                            )
+                        )
+                        continue
+                if 0 < ub.build_charges <= 1 and ub.unit_type in _CHARGE_BUILDERS:
+                    # A spent last charge and a loss look the same in the diff
+                    # (the scan only sees currently visible units).
+                    where = f"({ub.x},{ub.y})"
+                    if threats is None:
+                        prio = 2
+                        msg = f"Your {ub.name} ({ub.unit_type}) vanished at {where} (likely used its last charge; verify it was not captured or killed)."
+                    elif any(
+                        _hex_distance(ub.x, ub.y, t.x, t.y) <= 2 for t in threats
+                    ):
+                        prio = 1
+                        msg = f"Your {ub.name} ({ub.unit_type}) vanished at {where} with a hostile unit within 2 tiles: likely killed or captured."
+                    else:
+                        prio = 3
+                        msg = f"Your {ub.name} ({ub.unit_type}) vanished at {where} (likely used its last charge; no hostile nearby)."
+                    events.append(
+                        lq.TurnEvent(priority=prio, category="unit", message=msg)
+                    )
+                    continue
                 events.append(
                     lq.TurnEvent(
                         priority=1,
@@ -1792,6 +1833,20 @@ def _action_result(lines: list[str]) -> str:
             return f"Error: {line[4:]}"
     # No OK/ERR found — return all lines for debugging
     return "\n".join(lines)
+
+
+_CHARGE_BUILDERS = frozenset({"UNIT_BUILDER", "UNIT_MILITARY_ENGINEER"})
+
+
+def _hex_distance(x1: int, y1: int, x2: int, y2: int) -> int:
+    """Hex distance on the odd-r offset grid."""
+
+    def cube(x: int, y: int) -> tuple[int, int, int]:
+        q = x - (y - (y & 1)) // 2
+        return q, y, -q - y
+
+    a, b = cube(x1, y1), cube(x2, y2)
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
 
 
 _ATTACK_POLL_STEP = 0.25

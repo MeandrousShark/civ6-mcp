@@ -484,6 +484,8 @@ class CitySnapshot:
     turns_to_grow: int = 0
     loyalty: float = 100.0
     loyalty_per_turn: float = 0.0
+    x: int = -1
+    y: int = -1
 
 
 @dataclass

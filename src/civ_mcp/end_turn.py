@@ -1472,8 +1472,13 @@ async def execute_end_turn(gs: GameState) -> str:
             log.debug("MCP autosave failed for T%s", turn_after, exc_info=True)
 
     events: list[lq.TurnEvent] = []
+    scanned_threats: list[lq.ThreatInfo] | None = None
+    try:
+        scanned_threats = await gs.get_threat_scan()
+    except Exception:
+        log.debug("Threat scan failed", exc_info=True)
     if snap_before and snap_after:
-        events = gs._diff_snapshots(snap_before, snap_after)
+        events = gs._diff_snapshots(snap_before, snap_after, scanned_threats)
 
     # Query active notifications
     notifications: list[lq.GameNotification] = []
@@ -1500,8 +1505,10 @@ async def execute_end_turn(gs: GameState) -> str:
     # Threat scan — check for hostile units near cities
     threats: list[lq.ThreatInfo] = []
     try:
-        threat_lines = await gs.conn.execute_read(lq.build_threat_scan_query())
-        threats = lq.parse_threat_scan_response(threat_lines)
+        if scanned_threats is not None:
+            threats = scanned_threats
+        else:
+            threats = await gs.get_threat_scan()
         for t in threats:
             rs_str = f" RS:{t.ranged_strength}" if t.ranged_strength > 0 else ""
             events.append(
