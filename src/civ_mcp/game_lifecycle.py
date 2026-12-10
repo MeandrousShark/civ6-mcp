@@ -7,13 +7,43 @@ import sys
 from collections.abc import Mapping
 
 from civ_mcp import lua as lq
+from civ_mcp import tuner_client
 from civ_mcp.connection import GameConnection
 from civ_mcp.settings import env_flag, prune_old_saves_enabled
 
 log = logging.getLogger(__name__)
 
 
-async def dismiss_popup(conn: GameConnection) -> str:
+DIPLOMACY_VIEW_STATE = "DiplomacyActionView"
+
+
+async def close_diplomacy_view(conn: GameConnection) -> str:
+    """Close the diplomacy screen through its own Close(), releasing its engine lock.
+
+    Safe to call when nothing is open (returns ``IDLE``) and leaves a view
+    whose session is still open alone (``SESSION_OPEN|sid``). Also recovers a
+    view that was hidden while still initialized. Runs in the
+    DiplomacyActionView Lua state; falls back to an InGame popup event when
+    that state isn't known, which only works on a visible view.
+    """
+    await conn.ensure_game_states()
+    tried: set[int] = set()
+    # A reconnect inside execute_in_state can renumber the states; re-look it up once.
+    for _ in range(2):
+        idx = tuner_client.find_lua_state(conn.lua_states, DIPLOMACY_VIEW_STATE)
+        if idx is None or idx in tried:
+            break
+        tried.add(idx)
+        lines = await conn.execute_in_state(idx, lq.build_close_diplomacy_view())
+        result = lq.parse_close_diplomacy_view(lines)
+        if not result.startswith(("WRONG_STATE", "UNKNOWN")):
+            return result
+        log.info("DiplomacyActionView state %d unusable: %s", idx, result)
+    lines = await conn.execute_write(lq.build_close_diplomacy_view_ingame())
+    return lq.parse_close_diplomacy_view(lines)
+
+
+async def dismiss_popup(conn: GameConnection, close_diplomacy: bool = True) -> str:
     """Dismiss any blocking popup or UI overlay in the game.
 
     Three-phase approach:
@@ -25,8 +55,21 @@ async def dismiss_popup(conn: GameConnection) -> str:
     3. Safety net: always fire ExclusivePopupManager Close LuaEvents to
        ensure BulkHide counters are decremented even if Phase 1 caught
        the popup by name (SetHide) without proper cleanup.
+
+    ``close_diplomacy=False`` skips the diplomacy screen close, for callers
+    running while AI turns are processing (or that close it themselves).
     """
     dismissed = []
+
+    # A diplomacy screen left initialized holds an engine lock; close it
+    # properly first (no-op when nothing is open or a session is pending).
+    if close_diplomacy:
+        try:
+            dav = await close_diplomacy_view(conn)
+            if dav.startswith("CLOSED"):
+                dismissed.append("DiplomacyActionView")
+        except Exception as e:
+            log.debug("Diplomacy view close failed: %s", e)
 
     # Phase 1: Single batched InGame call — handles most cases in one roundtrip.
     # Covers: diplomacy screens, generic popups, world congress, boosts, etc.
@@ -56,9 +99,12 @@ async def dismiss_popup(conn: GameConnection) -> str:
         )
     # LeaderScene 3D model: SetHide does NOT clear the C++ 3D viewport.
     # Must fire Events.HideLeaderScreen() to unload the 3D leader model.
+    # Only for an orphaned leader: while DiplomacyActionView is visible it owns
+    # the scene and its Close() hides the leader.
     checks.append(
         'do local ls = ContextPtr:LookUpControl("/InGame/LeaderScene") '
-        "if ls and not ls:IsHidden() then "
+        'local dv = ContextPtr:LookUpControl("/InGame/DiplomacyActionView") '
+        "if ls and not ls:IsHidden() and (dv == nil or dv:IsHidden()) then "
         "  pcall(function() Events.HideLeaderScreen() end) "
         "  ls:SetHide(true) "
         '  print("DISMISSED|LeaderScene") '

@@ -397,7 +397,6 @@ end
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = x
 params[UnitOperationTypes.PARAM_Y] = y
-pcall(function() LuaEvents.DiplomacyActionView_ShowIngameUI() end)
 UnitManager.RequestOperation(unit, UnitOperationTypes.FOUND_CITY, params)
 print("OK:FOUNDED|" .. x .. "," .. y)
 print("{SENTINEL}")

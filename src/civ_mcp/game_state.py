@@ -43,6 +43,8 @@ class GameState:
         )
         self._end_turn_blocked: bool = False  # last end_turn hit a blocker (diplo/WC)
         self._pending_end_turn: bool = False  # ACTION_ENDTURN already in flight
+        self._war_cleanup_task: asyncio.Task | None = None
+        self._war_cleanup_player: int | None = None
         self._pending_end_turn_from: int | None = (
             None  # turn number when ACTION_ENDTURN was sent
         )
@@ -830,7 +832,10 @@ class GameState:
         result = _action_result(lines)
 
         # EXIT and error paths return immediately
-        if "SESSION_CLOSED" in result or result.startswith("Error"):
+        if result.startswith("Error"):
+            return result
+        if "SESSION_CLOSED" in result:
+            await self._close_diplomacy_view_after(other_player_id)
             return result
 
         # Phase 2: Give engine ~9 frames (0.3s at 30fps) to process the
@@ -841,6 +846,7 @@ class GameState:
             lq.build_check_diplomacy_session_state(other_player_id)
         )
         if not any("SESSION_OPEN" in l for l in check_lines):
+            await self._close_diplomacy_view_after(other_player_id, delay=0)
             return f"OK:RESPONDED|{response.upper()}|SESSION_CLOSED"
 
         # Phase 3: Session still open — check if dialogue text changed.
@@ -854,6 +860,7 @@ class GameState:
 
         if not post_sessions:
             # Session disappeared between checks (race condition)
+            await self._close_diplomacy_view_after(other_player_id, delay=0)
             return f"OK:RESPONDED|{response.upper()}|SESSION_CLOSED"
 
         if post_text == pre_text:
@@ -864,6 +871,7 @@ class GameState:
             )
             close_lua = lq.build_diplomacy_respond(other_player_id, "EXIT")
             await self.conn.execute_write(close_lua)
+            await self._close_diplomacy_view_after(other_player_id)
             return f"OK:RESPONDED|{response.upper()}|SESSION_CLOSED (auto-closed goodbye phase)"
 
         # Include the new dialogue text so the agent can see what the leader said
@@ -893,10 +901,18 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
 
-        if is_war and not result.startswith("ERR:"):
+        if result.startswith("Error"):
+            return result
+        if is_war:
             # War session left open for ~8s so the leader animation plays.
             # Background task will close session + dismiss DiplomacyActionView.
-            asyncio.create_task(self._cleanup_war_diplomacy(other_player_id))
+            self.cancel_war_cleanup()
+            self._war_cleanup_player = other_player_id
+            self._war_cleanup_task = asyncio.create_task(
+                self._cleanup_war_diplomacy(other_player_id)
+            )
+        else:
+            await self._close_diplomacy_view_after(other_player_id)
 
         return result
 
@@ -907,10 +923,15 @@ class GameState:
         OnDiplomacySessionClosed asynchronously so the view needs a frame
         to transition from CONVERSATION_MODE to OVERVIEW_MODE):
         1. CloseSession — view transitions to OVERVIEW_MODE
-        2. NaturalWonderPopup trick — forces Close() from OVERVIEW_MODE
+        2. close_diplomacy_view: runs the view's own Close()
+
+        Never runs UI-state Lua once end_turn has been requested; end_turn
+        also cancels this task and closes the view itself before requesting.
         """
         await asyncio.sleep(8)
         try:
+            if self._pending_end_turn:
+                return
             # Phase 1: close session → view goes to OVERVIEW_MODE
             lua1 = lq.build_war_close_session(other_player_id)
             await self.conn.execute_write(lua1)
@@ -918,11 +939,36 @@ class GameState:
             # Let engine process OnDiplomacySessionClosed
             await asyncio.sleep(1)
 
-            # Phase 2: force-dismiss the OVERVIEW_MODE view
-            lua2 = lq.build_war_dismiss_view()
-            await self.conn.execute_write(lua2)
+            if self._pending_end_turn:
+                return
+            # Phase 2: close the OVERVIEW_MODE view
+            await self.close_diplomacy_view()
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             log.warning("War diplomacy cleanup failed: %s", e)
+
+    def cancel_war_cleanup(self) -> bool:
+        """Cancel a pending war-declaration cleanup task; True if one was pending."""
+        task = self._war_cleanup_task
+        self._war_cleanup_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    async def finish_war_cleanup(self) -> None:
+        """Run a pending war cleanup's session close now (for end_turn).
+
+        Cancels the delayed task and closes the war session inline, then waits
+        for the view to settle. The caller closes the view afterwards.
+        """
+        player = self._war_cleanup_player
+        self._war_cleanup_player = None
+        if not self.cancel_war_cleanup() or player is None:
+            return
+        await self.conn.execute_write(lq.build_war_close_session(player))
+        await asyncio.sleep(1)
 
     # ------------------------------------------------------------------
     # Trade deal methods (InGame context)
@@ -941,7 +987,10 @@ class GameState:
     async def respond_to_deal(self, other_player_id: int, accept: bool) -> str:
         lua = lq.build_respond_to_deal(other_player_id, accept)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        result = _action_result(lines)
+        if not result.startswith("Error"):
+            await self._close_diplomacy_view_after(other_player_id)
+        return result
 
     async def propose_trade(
         self,
@@ -952,20 +1001,10 @@ class GameState:
         lua = lq.build_propose_trade(other_player_id, offer_items, request_items)
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
-        # Dismiss diplomacy UI left open by the trade session.
         # After CloseSession, the game transitions DiplomacyActionView to
-        # OVERVIEW_MODE (intel screen). Need a brief delay for the C++ UI
-        # state machine to settle, then dismiss it in a separate call.
-        await asyncio.sleep(0.3)
-        try:
-            await self.conn.execute_write(
-                'pcall(function() ContextPtr:LookUpControl("/InGame/DiplomacyActionView"):SetHide(true) end) '
-                "pcall(function() Events.HideLeaderScreen() end) "
-                "LuaEvents.DiplomacyActionView_ShowIngameUI() "
-                f'print("{lq.SENTINEL}")'
-            )
-        except Exception:
-            pass
+        # OVERVIEW_MODE (intel screen), which still holds its engine lock.
+        if not result.startswith("Error"):
+            await self._close_diplomacy_view_after(other_player_id)
         return result
 
     async def test_trade(
@@ -977,6 +1016,9 @@ class GameState:
         lua = lq.build_test_trade(other_player_id, offer_items, request_items)
         lines = await self.conn.execute_write(lua)
         result = lq.parse_test_trade_response(lines)
+        # The MAKE_DEAL session opens the diplomacy screen too.
+        if not any(l.startswith("ERR:") for l in lines):
+            await self._close_diplomacy_view_after(other_player_id)
         return narrate_test_trade(result)
 
     async def propose_peace(self, other_player_id: int) -> str:
@@ -985,6 +1027,7 @@ class GameState:
         result = _action_result(lines)
         if result.startswith("Error"):
             return result
+        await self._close_diplomacy_view_after(other_player_id)
         # War state is async — verify with a second round-trip
         verify_lines = await self.conn.execute_write(
             lq.build_check_war_state(other_player_id)
@@ -999,7 +1042,10 @@ class GameState:
     async def form_alliance(self, other_player_id: int, alliance_type: str) -> str:
         lua = lq.build_form_alliance(other_player_id, alliance_type.upper())
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        result = _action_result(lines)
+        if not result.startswith("Error"):
+            await self._close_diplomacy_view_after(other_player_id)
+        return result
 
     # ------------------------------------------------------------------
     # Policy methods (InGame context)
@@ -1426,9 +1472,46 @@ class GameState:
         return _action_result(lines)
 
     async def queue_wc_votes(self, votes: list[dict]) -> str:
-        """Store agent voting preferences and register WC event handler."""
+        """Store agent voting preferences and register WC event handler.
+
+        If the session is already in progress the handler would never fire,
+        so the votes are cast right away instead.
+        """
         lua = lq.build_register_wc_voter(votes=votes)
         lines = await self.conn.execute_write(lua)
+        result = _action_result(lines)
+        if result.startswith("Error"):
+            return result
+        now = await self.cast_wc_votes_now()
+        if now.startswith("WC_VOTES_CAST"):
+            return (
+                f"{now} (the session was already in progress, so the votes were "
+                "cast now and the congress resumed)"
+            )
+        if now == "WC_SPECIAL_SESSION":
+            return (
+                f"{result}\nNote: a special session (proposals) is in progress; "
+                "queued resolution votes don't cover it."
+            )
+        return result
+
+    async def cast_wc_votes_now(self) -> str:
+        """Cast queued World Congress votes if a session is open right now.
+
+        Returns ``WC_VOTES_CAST|resolutions|favor_spent`` or one of
+        WC_ALREADY_VOTED, WC_NO_VOTER, WC_NOT_IN_PROGRESS, WC_SPECIAL_SESSION.
+        """
+        lines = await self.conn.execute_write(lq.build_cast_wc_votes_now())
+        for line in lines:
+            if line.startswith("OK:WC_VOTES_CAST"):
+                return line[3:]
+            if line in (
+                "WC_ALREADY_VOTED",
+                "WC_NO_VOTER",
+                "WC_NOT_IN_PROGRESS",
+                "WC_SPECIAL_SESSION",
+            ):
+                return line
         return _action_result(lines)
 
     # ------------------------------------------------------------------
@@ -1747,11 +1830,74 @@ class GameState:
 
         return await execute_end_turn(self)
 
-    async def dismiss_popup(self) -> str:
-        """Dismiss any blocking popup or UI overlay."""
+    async def close_diplomacy_view(self) -> str:
+        """Close (or recover) the diplomacy screen so its engine lock is released."""
+        from civ_mcp.game_lifecycle import close_diplomacy_view
+
+        return await close_diplomacy_view(self.conn)
+
+    async def _wait_session_closed(self, player: int) -> bool:
+        """Poll until our session with ``player`` is gone; True if it closed.
+
+        CloseSession is applied asynchronously, and one issued in the same
+        Lua chunk as RequestSession can be lost (seen live after test_trade).
+        If the session is still open after ~1.5s, CloseSession is re-issued
+        once in a fresh call; gives up after ~3s.
+        """
+        reclosed = False
+        waited = 0.0
+        while True:
+            lines = await self.conn.execute_write(
+                lq.build_check_diplomacy_session_state(player)
+            )
+            if not any(l.startswith("SESSION_OPEN") for l in lines):
+                return True
+            if waited >= _SESSION_WAIT_S:
+                return False
+            if not reclosed and waited >= _SESSION_RECLOSE_S:
+                reclosed = True
+                log.info("Session with player %d still open; re-issuing CloseSession", player)
+                await self.conn.execute_write(lq.build_war_close_session(player))
+            await asyncio.sleep(_SESSION_POLL_S)
+            waited += _SESSION_POLL_S
+
+    async def _close_diplomacy_view_after(self, player: int, delay: float = 0.3) -> None:
+        """Close the diplomacy screen after a scripted session, never raising.
+
+        Waits for the session with ``player`` to actually end, then gives the
+        view a frame or so to react before closing it. Skipped while end_turn
+        is in flight: AI turns are processing, and the AI-initiated sessions
+        answered then close their own view.
+        """
+        if self._pending_end_turn:
+            return
+        try:
+            if not await self._wait_session_closed(player):
+                log.warning(
+                    "Diplomacy session with player %d still open after %.1fs; "
+                    "diplomacy view left as is",
+                    player,
+                    _SESSION_WAIT_S,
+                )
+                return
+            if delay > 0:
+                await asyncio.sleep(delay)
+            result = await self.close_diplomacy_view()
+            log_diplomacy_view_close(result, "after scripted session")
+        except Exception:
+            log.debug("Diplomacy view close failed", exc_info=True)
+
+    async def dismiss_popup(self, close_diplomacy: bool | None = None) -> str:
+        """Dismiss any blocking popup or UI overlay.
+
+        The diplomacy screen is closed too unless end_turn is in flight
+        (``close_diplomacy=None``) or the caller says not to.
+        """
         from civ_mcp.game_lifecycle import dismiss_popup
 
-        return await dismiss_popup(self.conn)
+        if close_diplomacy is None:
+            close_diplomacy = not self._pending_end_turn
+        return await dismiss_popup(self.conn, close_diplomacy=close_diplomacy)
 
     async def list_saves(self) -> str:
         """List available save files."""
@@ -1794,6 +1940,21 @@ class GameState:
         from civ_mcp.game_lifecycle import execute_lua
 
         return await execute_lua(self.conn, code, context)
+
+
+_SESSION_POLL_S = 0.25
+_SESSION_RECLOSE_S = 1.5
+_SESSION_WAIT_S = 3.0
+
+_DAV_WARN_PREFIXES = ("SESSION_CHECK_FAILED", "UNKNOWN", "NOT_CLOSED", "ERROR")
+
+
+def log_diplomacy_view_close(result: str, where: str) -> None:
+    """Log a close_diplomacy_view result; outcomes that may leave the lock held warn."""
+    if result.startswith(_DAV_WARN_PREFIXES):
+        log.warning("Diplomacy view close (%s) did not release the view: %s", where, result)
+    elif not result.startswith("IDLE"):
+        log.info("Diplomacy view close (%s): %s", where, result)
 
 
 def _action_result(lines: list[str]) -> str:

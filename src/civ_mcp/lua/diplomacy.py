@@ -297,8 +297,6 @@ local sid = DiplomacyManager.FindOpenSessionID(me, {other_player_id})
 if sid == nil or sid < 0 then {_bail("ERR:NO_SESSION")} end
 if "{response}" == "EXIT" then
     DiplomacyManager.CloseSession(sid)
-    LuaEvents.DiplomacyActionView_ShowIngameUI()
-    pcall(function() Events.HideLeaderScreen() end)
     print("OK:SESSION_CLOSED")
     print("{SENTINEL}"); return
 end
@@ -321,8 +319,6 @@ local sid = DiplomacyManager.FindOpenSessionID(me, {other_player_id})
 if sid and sid >= 0 then
     print("SESSION_OPEN|" .. sid)
 else
-    pcall(function() LuaEvents.DiplomacyActionView_ShowIngameUI() end)
-    pcall(function() Events.HideLeaderScreen() end)
     print("SESSION_CLOSED")
 end
 print("{SENTINEL}")
@@ -418,7 +414,7 @@ if not valid then
 end"""
 
     # War declarations leave the session open so the leader animation plays.
-    # Python schedules cleanup after ~8s via build_war_diplo_cleanup().
+    # GameState._cleanup_war_diplomacy closes it after ~8s.
     close_session_lua = "" if is_war else "    DiplomacyManager.CloseSession(sid)"
     cleanup_lua = "" if is_war else _lua_close_diplo_session()
 
@@ -493,25 +489,172 @@ print("{sentinel}")
 """
 
 
-def build_war_dismiss_view() -> str:
-    """Phase 2: force-dismiss DiplomacyActionView from OVERVIEW_MODE (InGame context).
+# Sets openSid (first open session with another player) or scanErr. Fails
+# closed: an error means "don't touch the view".
+_LUA_OPEN_SESSION_SCAN = """
+local openSid, scanErr = nil, nil
+do
+    local okMe, me = pcall(function() return Game.GetLocalPlayer() end)
+    if not okMe then scanErr = tostring(me) end
+    for i = 0, 62 do
+        if scanErr or openSid then break end
+        -- Same filter as the session queries; dead/barbarian slots are skipped.
+        local okP, alive = pcall(function() return Players[i] ~= nil and Players[i]:IsAlive() end)
+        if okP and alive and i ~= me then
+            local ok, sid = pcall(DiplomacyManager.FindOpenSessionID, me, i)
+            if not ok then scanErr = tostring(sid)
+            elseif sid ~= nil and sid >= 0 then openSid = sid end
+        end
+    end
+end
+"""
 
-    NaturalWonderPopup_Shown triggers OnBlockingPopupShown → OnForceClose →
-    CloseFocusedState(true) → Close() which calls UninitializeView + ShowIngameUI
-    (balancing InitializeView's HideIngameUI).  NaturalWonderPopup_Closed then
-    balances NW's own BulkHide(true) entry.
+# Hides our own leftover deal screen. Close() doesn't (only
+# OnDiplomacySessionClosed fires DiploPopup_HideDeal), and once the view is
+# uninitialized that handler returns early. Expects showingDeal in scope.
+_LUA_HIDE_OWN_DEAL = """
+local dealHidden = false
+do
+    local dealVisible = false
+    pcall(function()
+        local d = ContextPtr:LookUpControl("/InGame/DiplomacyDealView")
+        dealVisible = d ~= nil and not d:IsHidden()
+    end)
+    if showingDeal == true or dealVisible then
+        dealHidden = pcall(function() LuaEvents.DiploPopup_HideDeal() end)
+    end
+end
+"""
 
-    Must be called in a SEPARATE Lua execution from CloseSession — the engine
-    fires OnDiplomacySessionClosed asynchronously, so the view needs a frame to
-    transition from CONVERSATION_MODE to OVERVIEW_MODE first.
+
+def build_close_diplomacy_view() -> str:
+    """Close the diplomacy screen the way the game does (DiplomacyActionView state).
+
+    Runs in the DiplomacyActionView Lua state, not InGame. The view takes an
+    engine event lock in InitializeView (UI.ReferenceCurrentEvent) and only
+    releases it in UninitializeView, which Close() reaches. Hiding the view
+    from InGame keeps the lock, and the turn-end cleanup (OnForceClose) skips
+    hidden views, so the next AI that opens a session with us hangs.
+
+    Also recovers a view that older code force-hid while it was initialized:
+    Close() works on a hidden view. That old code already fired
+    DiplomacyActionView_ShowIngameUI, which popped the input stack back to
+    InputContext.World; only in that case is Close()'s own ShowIngameUI
+    suppressed, keeping InGame's bulk-hide counter and input stack balanced.
+
+    Does nothing when the view isn't initialized or any diplomacy session of
+    ours is open (or the check fails). Prints ``DAV|...`` status lines.
     """
-    return """
-LuaEvents.NaturalWonderPopup_Shown()
-LuaEvents.NaturalWonderPopup_Closed()
-pcall(function() Events.HideLeaderScreen() end)
-print("OK:VIEW_DISMISSED")
+    return (
+        """
+if type(Close) ~= "function" or type(UninitializeView) ~= "function" then
+    local id = "?"
+    pcall(function() id = tostring(ContextPtr:GetID()) end)
+    print("DAV|WRONG_STATE|" .. id)
+    print("{SENTINEL}") return
+end
+-- View state lives in file locals. The live game has no debug library, so the
+-- upvalue reads are optional and the guess below is the normal path.
+local function upv(name)
+    if type(debug) ~= "table" or type(debug.getupvalue) ~= "function" then return nil end
+    for i = 1, 255 do
+        local n, v = debug.getupvalue(UninitializeView, i)
+        if n == nil then return nil end
+        if n == name then return v end
+    end
+    return nil
+end
+local hidden = ContextPtr:IsHidden()
+local inited = upv("ms_bIsViewInitialized")
+local lockBefore = upv("m_eventID")
+local showingDeal = upv("ms_bShowingDeal")
+local via = "upvalue"
+if inited == nil then
+    via = "guess"
+    inited = (not hidden) or (ms_SelectedPlayerID ~= nil and ms_SelectedPlayerID ~= -1)
+end
+local sid = ms_ActiveSessionID
+print("DAV|STATE|hidden=" .. tostring(hidden) .. "|init=" .. tostring(inited) .. "|lock=" .. tostring(lockBefore) .. "|session=" .. tostring(sid) .. "|deal=" .. tostring(showingDeal) .. "|via=" .. via)
+if not inited then print("DAV|IDLE") print("{SENTINEL}") return end
+if sid ~= nil then
+    local ok, isOpen = pcall(DiplomacyManager.IsSessionIDOpen, sid)
+    if not ok then print("DAV|SESSION_CHECK_FAILED|" .. tostring(isOpen)) print("{SENTINEL}") return end
+    if isOpen then print("DAV|SESSION_OPEN|" .. tostring(sid)) print("{SENTINEL}") return end
+end
+"""
+        + _LUA_OPEN_SESSION_SCAN
+        + """
+if scanErr then print("DAV|SESSION_CHECK_FAILED|" .. scanErr) print("{SENTINEL}") return end
+if openSid then print("DAV|SESSION_OPEN|" .. tostring(openSid)) print("{SENTINEL}") return end
+"""
+        + _LUA_HIDE_OWN_DEAL
+        + """
+local suppress = false
+if hidden then
+    local ok, ctx = pcall(function() return Input.GetActiveContext() end)
+    suppress = ok and ctx ~= nil and InputContext ~= nil and InputContext.World ~= nil and ctx == InputContext.World
+end
+local realEvents = LuaEvents
+if suppress then
+    LuaEvents = setmetatable({ DiplomacyActionView_ShowIngameUI = function() end }, { __index = realEvents })
+end
+local ok, err = pcall(Close)
+LuaEvents = realEvents
+if not ok then print("DAV|ERROR|" .. tostring(err)) print("{SENTINEL}") return end
+print("DAV|CLOSED|lock_before=" .. tostring(lockBefore) .. "|lock_after=" .. tostring(upv("m_eventID")) .. "|was_hidden=" .. tostring(hidden) .. "|suppressed_show=" .. tostring(suppress) .. "|deal_hidden=" .. tostring(dealHidden))
 print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
+"""
+    ).replace("{SENTINEL}", SENTINEL)
+
+
+def build_close_diplomacy_view_ingame() -> str:
+    """Fallback close from InGame when the DiplomacyActionView state is unknown.
+
+    WonderBuilt/NaturalWonder popups tell the view to close
+    (OnBlockingPopupShown -> OnForceClose). InGame also bulk-hides on
+    NaturalWonderPopup_Shown, so _Closed is always fired after it. Only works
+    on a visible view, and in CINEMA_MODE or with the view's dialog open
+    OnForceClose doesn't reach Close(); the result is checked, not assumed.
+    Skips when any of our diplomacy sessions is open or the check fails.
+    """
+    return (
+        """
+local dv = ContextPtr:LookUpControl("/InGame/DiplomacyActionView")
+if dv == nil or dv:IsHidden() then
+    print("DAV|NO_STATE|view hidden or missing; cannot release from InGame")
+    print("{SENTINEL}") return
+end
+"""
+        + _LUA_OPEN_SESSION_SCAN
+        + """
+if scanErr then print("DAV|SESSION_CHECK_FAILED|" .. scanErr) print("{SENTINEL}") return end
+if openSid then print("DAV|SESSION_OPEN|" .. tostring(openSid)) print("{SENTINEL}") return end
+local showingDeal = nil
+"""
+        + _LUA_HIDE_OWN_DEAL
+        + """
+local okShown, errShown = pcall(function() LuaEvents.NaturalWonderPopup_Shown() end)
+local okClosed, errClosed = pcall(function() LuaEvents.NaturalWonderPopup_Closed() end)
+local errs = ""
+if not okShown then errs = errs .. "|shown_err=" .. tostring(errShown) end
+if not okClosed then errs = errs .. "|closed_err=" .. tostring(errClosed) end
+if dv:IsHidden() then
+    print("DAV|CLOSED_VIA_EVENT|deal_hidden=" .. tostring(dealHidden) .. errs)
+else
+    print("DAV|NOT_CLOSED|view still visible (cinema mode or dialog open?)" .. errs)
+end
+print("{SENTINEL}")
+"""
+    ).replace("{SENTINEL}", SENTINEL)
+
+
+def parse_close_diplomacy_view(lines: list[str]) -> str:
+    """Summarise ``DAV|`` lines from the close builders, e.g. ``CLOSED|lock_before=3|...``."""
+    status = [l[4:] for l in lines if l.startswith("DAV|") and not l.startswith("DAV|STATE|")]
+    state = [l[4:] for l in lines if l.startswith("DAV|STATE|")]
+    if not status:
+        return "UNKNOWN" + (f" ({state[0]})" if state else "")
+    return status[-1] + (f" ({state[0]})" if state else "")
 
 
 def build_deal_options_query(other_player_id: int) -> str:
@@ -1076,8 +1219,8 @@ def build_propose_peace(other_player_id: int) -> str:
     """Propose white peace to a civilization we're at war with (InGame context).
 
     Session type is "MAKE_PEACE" (not "PROPOSE_PEACE_DEAL" which silently fails).
-    After sending the deal, close the session with NEGATIVE+CloseSession loop,
-    then ShowIngameUI + Events.HideLeaderScreen() to restore HUD and dismiss 3D leader.
+    After sending the deal, close the session with NEGATIVE+CloseSession loop.
+    The caller then closes the diplomacy screen with build_close_diplomacy_view.
     """
     return f"""
 local me = Game.GetLocalPlayer()

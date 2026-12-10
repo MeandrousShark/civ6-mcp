@@ -244,7 +244,7 @@ class PopupWatcher:
                             "PopupWatcher: dismissing popup after %.1fs",
                             now - first_seen,
                         )
-                        await dismiss_popup(self._conn)
+                        await dismiss_popup(self._conn, close_diplomacy=False)
                         first_seen = None
                 else:
                     # CRITICAL or CLEAR — reset timer

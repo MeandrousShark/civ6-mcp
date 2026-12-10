@@ -230,9 +230,12 @@ def raise_if_unsupported(lines: list[str]) -> None:
 
 
 def _lua_close_diplo_session() -> str:
-    """Lua snippet: close any open diplomacy session with ``target``, restore UI.
+    """Lua snippet: close any open diplomacy session with ``target``.
 
-    Expects ``me`` and ``target`` to be defined in scope.
+    Expects ``me`` and ``target`` to be defined in scope. The diplomacy
+    screen is closed afterwards by a separate call in its own Lua state
+    (``build_close_diplomacy_view``); hiding it from here would leave its
+    engine event lock held.
     """
     return (
         "for r = 1, 5 do "
@@ -242,9 +245,7 @@ def _lua_close_diplo_session() -> str:
         "sid = DiplomacyManager.FindOpenSessionID(me, target) "
         "if not sid or sid < 0 then break end "
         "DiplomacyManager.CloseSession(sid) "
-        "end "
-        "LuaEvents.DiplomacyActionView_ShowIngameUI() "
-        "pcall(function() Events.HideLeaderScreen() end)"
+        "end"
     )
 
 

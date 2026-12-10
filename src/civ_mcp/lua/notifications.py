@@ -51,6 +51,73 @@ print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
 
 
+def build_end_turn_preflight() -> str:
+    """Check the game will accept ACTION_ENDTURN right now (InGame context).
+
+    Mirrors ActionPanel.lua DoEndTurn (UI.IsProcessingMessages,
+    UI.CanEndTurn) and adds what silently drops the request for us: an open
+    diplomacy session with the local player, or a visible leader/deal screen
+    (DiplomacyActionView holds an engine event lock while open). Prints
+    ``ENDTURN_OK`` or ``ENDTURN_BLOCKED|reason; reason``.
+    """
+    return """
+local me = Game.GetLocalPlayer()
+local reasons = {}
+local okBusy, busy = pcall(function() return UI.IsProcessingMessages() end)
+if okBusy and busy then table.insert(reasons, "the game is busy processing messages") end
+local okCan, can = pcall(function() return UI.CanEndTurn() end)
+if okCan and can == false then table.insert(reasons, "UI.CanEndTurn() is false (an end-turn blocker is pending)") end
+for i = 0, 62 do
+    local okA, alive = pcall(function() return i ~= me and Players[i] ~= nil and Players[i]:IsAlive() end)
+    if okA and alive then
+        local okS, sid = pcall(DiplomacyManager.FindOpenSessionID, me, i)
+        if okS and sid and sid >= 0 then
+            local name = tostring(i)
+            pcall(function() name = Locale.Lookup(PlayerConfigurations[i]:GetCivilizationShortDescription()) end)
+            table.insert(reasons, "a diplomacy session with " .. name .. " is open (leader or deal screen)")
+        end
+    end
+end
+local dv = ContextPtr:LookUpControl("/InGame/DiplomacyActionView")
+if dv and not dv:IsHidden() then table.insert(reasons, "a leader screen is open") end
+local ddv = ContextPtr:LookUpControl("/InGame/DiplomacyDealView")
+if ddv and not ddv:IsHidden() then table.insert(reasons, "a trade deal screen is open") end
+if #reasons == 0 then print("ENDTURN_OK") else print("ENDTURN_BLOCKED|" .. table.concat(reasons, "; ")) end
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+
+
+def build_turn_activity_query() -> str:
+    """Whose turn is active (GameCore context).
+
+    Prints ``TURNSTATE|local_active|other_active_count|turn``.
+    """
+    return """
+local me = Game.GetLocalPlayer()
+local mine = Players[me]:IsTurnActive()
+local others = 0
+for i = 0, 62 do
+    if i ~= me and Players[i] and Players[i]:IsAlive() and Players[i]:IsTurnActive() then
+        others = others + 1
+    end
+end
+print("TURNSTATE|" .. tostring(mine) .. "|" .. others .. "|" .. Game.GetCurrentGameTurn())
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+
+
+def parse_turn_activity(lines: list[str]) -> tuple[bool, int, int] | None:
+    """Parse ``TURNSTATE|local_active|others|turn``; None if missing or malformed."""
+    for line in lines:
+        if line.startswith("TURNSTATE|"):
+            parts = line.split("|")
+            try:
+                return parts[1] == "true", int(parts[2]), int(parts[3])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
 def build_notifications_query() -> str:
     """Query NotificationManager for active notifications (InGame context)."""
     return """

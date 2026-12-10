@@ -10,6 +10,7 @@ import civ_mcp.narrate as nr
 from civ_mcp import lua as lq
 from civ_mcp.connection import LuaError
 from civ_mcp.game_lifecycle import cleanup_old_autosaves, save_game
+from civ_mcp.game_state import log_diplomacy_view_close
 
 if TYPE_CHECKING:
     from civ_mcp.game_state import GameState
@@ -23,6 +24,141 @@ WC_HANDLER_CHECK_LUA = (
     "__civmcp_wc_voted_turn == Game.GetCurrentGameTurn()) "
     f'and "HANDLER_SET" or "NO_HANDLER"); print("{lq.SENTINEL}")'
 )
+
+
+async def _cast_wc_votes_if_in_session(gs: GameState) -> tuple[str | None, bool]:
+    """Cast queued World Congress votes if the session is open now.
+
+    Returns (message, voted). message is set when end_turn should stop and
+    report: votes were just cast (which resumes the congress the way
+    WorldCongressPopup OnAccept does) or a special session needs the player.
+    voted is True when our votes are in for this turn.
+    """
+    try:
+        result = await gs.cast_wc_votes_now()
+    except Exception:
+        log.debug("WC cast-now failed", exc_info=True)
+        return None, False
+    if result.startswith("WC_VOTES_CAST"):
+        parts = result.split("|")
+        n = parts[1] if len(parts) > 1 else "?"
+        spent = parts[2] if len(parts) > 2 else "?"
+        return (
+            f"World Congress was already in session: cast queued votes on {n} "
+            f"resolution(s) ({spent} favor) and submitted. The congress resolves "
+            "now; check get_game_overview, and if the turn has not advanced, call "
+            "end_turn() again."
+        ), True
+    if result == "WC_SPECIAL_SESSION":
+        return (
+            "World Congress special session (proposals) is in progress; queued "
+            "resolution votes don't cover it. Vote in the game, then end_turn() again."
+        ), False
+    return None, result == "WC_ALREADY_VOTED"
+
+
+async def _can_end_despite_blockers(
+    gs: GameState, hard_blockers: list[tuple[str, str]], wc_session_unvoted: bool
+) -> bool:
+    """True when UI.CanEndTurn() says the turn can end despite our blockers.
+
+    Never true for an open World Congress session we haven't voted in:
+    ACTION_ENDTURN would resolve it without our votes.
+    """
+    if wc_session_unvoted:
+        log.info("Open World Congress session without our votes - not ending the turn")
+        return False
+    try:
+        can_end_lines = await gs.conn.execute_write(
+            f"local can = UI.CanEndTurn(); "
+            f'print(can and "CAN_END" or "CANNOT_END"); '
+            f'print("{lq.SENTINEL}")'
+        )
+    except Exception:
+        log.debug("UI.CanEndTurn check failed", exc_info=True)
+        return False
+    if any(l == "CAN_END" for l in can_end_lines):
+        log.info(
+            "UI.CanEndTurn()=true despite blockers %s - proceeding",
+            [bt for bt, _ in hard_blockers],
+        )
+        return True
+    return False
+
+
+async def _close_diplomacy_before_end_turn(gs: GameState) -> None:
+    """Release the diplomacy screen before ACTION_ENDTURN.
+
+    A diplomacy screen left initialized keeps its engine lock, and the next AI
+    that opens a session with us hangs. A war declaration's delayed cleanup
+    that is still pending gets its session closed first, so neither the
+    session nor the view is left up across the request.
+    """
+    try:
+        await gs.finish_war_cleanup()
+    except Exception:
+        log.warning("Pre-end-turn war session close failed", exc_info=True)
+    try:
+        dav = await gs.close_diplomacy_view()
+        log_diplomacy_view_close(dav, "pre-end-turn")
+    except Exception:
+        log.debug("Pre-end-turn diplomacy view close failed", exc_info=True)
+
+
+async def _end_turn_preflight(gs: GameState) -> str | None:
+    """Return why the game would drop ACTION_ENDTURN right now, or None.
+
+    InGame, so only called before the request (never while AI turns run).
+    A failed check returns None so it can't block the turn by itself. A
+    block is re-checked once ~0.5s later, since UI.IsProcessingMessages and
+    just-closed screens can be transient.
+    """
+
+    async def check() -> str | None:
+        try:
+            lines = await gs.conn.execute_write(lq.build_end_turn_preflight())
+        except Exception:
+            log.debug("End-turn preflight failed", exc_info=True)
+            return None
+        for line in lines:
+            if line.startswith("ENDTURN_BLOCKED|"):
+                return line.split("|", 1)[1]
+        return None
+
+    if await check() is None:
+        return None
+    await asyncio.sleep(0.5)
+    return await check()
+
+
+async def _end_turn_request_dropped(gs: GameState, turn_before: int | None) -> bool:
+    """True if the game silently ignored our ACTION_ENDTURN.
+
+    GameCore only (safe while AIs may be processing). Dropped means the local
+    player's turn is still active, nobody else's is, and the turn number
+    hasn't moved, on two samples ~1s apart. Any read failure means "not
+    dropped", so the normal polling continues.
+    """
+
+    async def sample() -> tuple[bool, int, int] | None:
+        try:
+            return lq.parse_turn_activity(
+                await gs.conn.execute_read(lq.build_turn_activity_query())
+            )
+        except Exception:
+            log.debug("Turn activity query failed", exc_info=True)
+            return None
+
+    def stuck(state: tuple[bool, int, int] | None) -> bool:
+        if state is None:
+            return False
+        mine, others, turn = state
+        return mine and others == 0 and (turn_before is None or turn <= turn_before)
+
+    if not stuck(await sample()):
+        return False
+    await asyncio.sleep(1.0)
+    return stuck(await sample())
 
 
 async def _check_mid_turn_diplomacy(
@@ -64,6 +200,8 @@ async def _check_mid_turn_diplomacy(
                     "Auto-dismissed war declaration from %s",
                     ws.other_civ_name,
                 )
+            # No view close here: AI turns are processing, and an
+            # AI-initiated view closes itself in OnDiplomacySessionClosed.
             # Remove war sessions from the list
             mid_sessions = [s for s in mid_sessions if not s.is_at_war]
             # If only war sessions, resume polling (original ACTION_ENDTURN
@@ -556,7 +694,8 @@ async def execute_end_turn(gs: GameState) -> str:
     # 2. Pre-dismiss any ExclusivePopupManager popups (wonder, disaster, era)
     # that may hold engine locks blocking turn advancement.
     try:
-        pre_dismiss = await gs.dismiss_popup()
+        # The diplomacy screen is closed right before ACTION_ENDTURN instead.
+        pre_dismiss = await gs.dismiss_popup(close_diplomacy=False)
         if "Dismissed" in pre_dismiss:
             log.info("Pre-turn popup dismissed: %s", pre_dismiss)
     except Exception:
@@ -585,6 +724,10 @@ async def execute_end_turn(gs: GameState) -> str:
                         f"then queue_wc_votes() to register your votes, "
                         f"then call end_turn() again."
                     )
+                if wc_status.is_in_session:
+                    cast_msg, _ = await _cast_wc_votes_if_in_session(gs)
+                    if cast_msg:
+                        return cast_msg
     except Exception:
         log.debug("WC imminence check failed", exc_info=True)
 
@@ -601,6 +744,7 @@ async def execute_end_turn(gs: GameState) -> str:
 
             resolved_any = False
             hard_blockers: list[tuple[str, str]] = []
+            wc_session_unvoted = False
 
             for blocking_type, blocking_msg in blockers:
                 # --- Auto-resolvable soft blockers ---
@@ -665,7 +809,13 @@ async def execute_end_turn(gs: GameState) -> str:
                 if blocking_type == "ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION":
                     # NEVER auto-resolve session blockers — the agent must
                     # call get_world_congress() and queue_wc_votes()
-                    # to deploy diplomatic favor strategically.
+                    # to deploy diplomatic favor strategically. Queued votes
+                    # are cast now (the Stage1 handler can't fire anymore).
+                    cast_msg, voted = await _cast_wc_votes_if_in_session(gs)
+                    if cast_msg:
+                        return cast_msg
+                    if not voted:
+                        wc_session_unvoted = True
                     hard_blockers.append((blocking_type, blocking_msg))
                     continue
 
@@ -1079,20 +1229,10 @@ async def execute_end_turn(gs: GameState) -> str:
 
                 # Ask the game if turn can actually end despite our blockers.
                 # Safe here — we haven't started AI processing yet (pre-end-turn phase).
-                try:
-                    can_end_lines = await gs.conn.execute_write(
-                        f"local can = UI.CanEndTurn(); "
-                        f'print(can and "CAN_END" or "CANNOT_END"); '
-                        f'print("{lq.SENTINEL}")'
-                    )
-                    if any(l == "CAN_END" for l in can_end_lines):
-                        log.info(
-                            "UI.CanEndTurn()=true despite blockers %s — proceeding",
-                            [bt for bt, _ in hard_blockers],
-                        )
-                        break  # fall through to end_turn request
-                except Exception:
-                    log.debug("UI.CanEndTurn check failed", exc_info=True)
+                if await _can_end_despite_blockers(
+                    gs, hard_blockers, wc_session_unvoted
+                ):
+                    break  # fall through to end_turn request
 
                 lines_out: list[str] = ["Cannot end turn — resolve these blockers:"]
                 for bt, bm in hard_blockers:
@@ -1148,6 +1288,7 @@ async def execute_end_turn(gs: GameState) -> str:
     # After mid-turn diplomacy/deals, the game auto-continues AI processing
     # with the original request, so we only need to poll for advancement.
     lua = lq.build_end_turn()
+    sent_now = False
     if gs._pending_end_turn:
         log.info(
             "Skipping ACTION_ENDTURN — previous request still in flight (from turn %s)",
@@ -1158,9 +1299,16 @@ async def execute_end_turn(gs: GameState) -> str:
         if gs._pending_end_turn_from is not None:
             turn_before = gs._pending_end_turn_from
     else:
+        await _close_diplomacy_before_end_turn(gs)
+        # The game silently drops ACTION_ENDTURN while e.g. a leader or deal
+        # screen is open, and polling would then wait ~10 minutes for nothing.
+        blocked = await _end_turn_preflight(gs)
+        if blocked:
+            return f"Cannot end turn: {blocked}. Close it (or answer it), then end_turn again."
         await gs.conn.execute_write(lua)
         gs._pending_end_turn = True
         gs._pending_end_turn_from = turn_before
+        sent_now = True
 
     # Poll for turn advancement using GameCore-only queries.
     # CRITICAL: Do NOT send InGame queries while AI civs are processing
@@ -1181,6 +1329,16 @@ async def execute_end_turn(gs: GameState) -> str:
         ):
             advanced = True
             break
+
+    if not advanced and sent_now and await _end_turn_request_dropped(gs, turn_before):
+        gs._pending_end_turn = False
+        gs._pending_end_turn_from = None
+        return (
+            "End turn request was not accepted by the game (still our turn and no "
+            "other player is taking theirs). Something on screen may be blocking it, "
+            "e.g. a leader, deal or popup screen; check get_pending_diplomacy / "
+            "dismiss_popup, then end_turn again."
+        )
 
     # Phase 2: Slow polling (5 min) — AI can take 1-5 min on large maps,
     # especially during wars with many units. GameCore-only queries.
@@ -1303,7 +1461,7 @@ async def execute_end_turn(gs: GameState) -> str:
         # Single popup dismiss attempt (NOT a loop — looped dismissal
         # during AI processing was a primary cause of AI hangs).
         try:
-            dismissed = await gs.dismiss_popup()
+            dismissed = await gs.dismiss_popup(close_diplomacy=False)
             if "Dismissed" in dismissed:
                 log.info("Post-timeout popup dismissed: %s", dismissed)
                 await gs.conn.execute_write(lua)

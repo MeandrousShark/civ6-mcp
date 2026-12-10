@@ -154,6 +154,10 @@ class GameConnection:
         await self.disconnect()
         await self.connect()
 
+    async def ensure_game_states(self) -> None:
+        """Connect if needed and make sure in-game Lua states are discovered."""
+        await self._ensure_game_states()
+
     async def _ensure_game_states(self) -> None:
         """Ensure we have GameCore and InGame state indexes.
 

@@ -43,10 +43,17 @@ local pDiplo = Players[me]:GetDiplomacy()
 local wc = Game.GetWorldCongress()
 if not wc then {_bail("ERR:NO_WORLD_CONGRESS|World Congress not available yet")} end
 local inSession = wc:IsInSession()
+-- The popup opens on these turn segments (WorldCongressPopup.lua CheckShouldOpen).
+pcall(function()
+    local seg = Game.GetCurrentTurnSegment()
+    if seg == DB.MakeHash("TURNSEG_WORLDCONGRESS_1") or seg == DB.MakeHash("TURNSEG_WORLDCONGRESS_2") then
+        inSession = true
+    end
+end)
 local meeting = wc:GetMeetingStatus()
 local turnsLeft = meeting and meeting.TurnsLeft or -1
 local favor = Players[me]:GetFavor()
-local costs = wc:GetVotesandFavorCost()
+local costs = wc:GetVotesandFavorCost(me)
 local maxVotes = costs.MaxVotes or 5
 local costStr = ""
 for i = 0, maxVotes do
@@ -54,7 +61,9 @@ for i = 0, maxVotes do
     costStr = costStr .. tostring(costs[i] or 0)
 end
 print("WC_STATUS|" .. tostring(inSession) .. "|" .. turnsLeft .. "|" .. favor .. "|" .. maxVotes .. "|" .. costStr)
-local ress = wc:GetResolutions()
+-- Same call as WorldCongressPopup: with the local player it returns this
+-- session's resolutions while in session.
+local ress = wc:GetResolutions(me)
 if ress then
     for _, res in ipairs(ress) do
         local rType = res.Type
@@ -119,7 +128,7 @@ if ress then
     end
 end
 if inSession then
-    local props = wc:GetProposals()
+    local props = wc:GetProposals(me)
     if props then
         for _, prop in ipairs(props) do
             local sid = prop.SenderID or -1
@@ -234,76 +243,23 @@ print("OK:CONGRESS_SUBMITTED")
 print("{SENTINEL}")
 """
 
-
-def build_register_wc_voter(votes: list[dict] | None = None) -> str:
-    """Register a one-shot Events.WorldCongressStage1 handler (InGame context).
-
-    The handler fires during WC turn-segment processing (inside ACTION_ENDTURN),
-    casts votes using the player's diplomatic favor, and submits.
-
-    Args:
-        votes: Optional list of agent preferences, each dict with keys:
-            hash (int) — resolution type hash
-            option (int) — 1 for A, 2 for B
-            target (int or str) - player ID for PlayerType resolutions, or raw
-                           value (number or identifier string) for non-player
-                           targets. The handler resolves this
-                           to the correct 0-based index at runtime.
-            votes (int) — max votes to allocate
-            If None, handler uses default strategy: spread favor evenly,
-            option A, target 0.
-    """
-    # Build the Lua table literal for agent vote preferences
-    if votes:
-        entries = []
-        if not isinstance(votes, list):
-            raise ValueError("votes must be a JSON list of objects")
-        for v in votes:
-            if not isinstance(v, dict):
-                raise ValueError(f"Invalid vote entry {v!r}: expected an object")
-            # These come from agent-supplied JSON, so the tool schema has not
-            # checked their types — coerce before they reach Lua.
-            h = lua_int(v.get("hash", v.get("resolution_hash", 0)), "hash")
-            o = lua_int(v.get("option", 1), "option")
-            t = _wc_target_literal(v.get("target", v.get("target_index", 0)))
-            n = lua_int(v.get("votes", v.get("num_votes", 5)), "votes")
-            entries.append(f'["{h}"] = {{o={o}, t={t}, v={n}}}')
-        prefs_lua = "{" + ", ".join(entries) + "}"
-    else:
-        prefs_lua = "nil"
-
-    return f"""
-{_require_feature("world_congress")}
--- Clean up any stale handler
-if __civmcp_wc_handler then
-    pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
-    __civmcp_wc_handler = nil
-end
-
-__civmcp_wc_votes = {prefs_lua}
-
-local function handler()
+# Defines global __civmcp_wc_cast(prefs, resume): votes on every resolution
+# from prefs (or the default spread), submits like WorldCongressPopup OnAccept,
+# and records the vote turn. resume=true also sends ACTION_ENDTURN, which
+# OnAccept uses to move the congress turn segment on. Returns votes cast and
+# favor spent.
+_WC_CAST_LUA = """
+function __civmcp_wc_cast(prefs, resume)
     local me = Game.GetLocalPlayer()
     local wc = Game.GetWorldCongress()
-    if not wc or not wc:IsInSession() then return end
-
     local favor = Players[me]:GetFavor()
-    local costs = wc:GetVotesandFavorCost()
+    local costs = wc:GetVotesandFavorCost(me)
     local maxV = costs.MaxVotes or 5
-    local ress = wc:GetResolutions()
-    if not ress or #ress == 0 then
-        UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {{}})
-        __civmcp_wc_voted_turn = Game.GetCurrentGameTurn()
-        __civmcp_wc_votes = nil
-        pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
-        __civmcp_wc_handler = nil
-        return
-    end
-
-    local prefs = __civmcp_wc_votes
-    local nRes = #ress
-
-    for ri, res in ipairs(ress) do
+    local ress = wc:GetResolutions(me)
+    local cast, spent = 0, 0
+    local nRes = ress and #ress or 0
+    for ri = 1, nRes do
+        local res = ress[ri]
         local rHash = res.Type
         local pref = prefs and prefs[tostring(rHash)]
         local option = pref and pref.o or 1
@@ -350,22 +306,118 @@ local function handler()
         end
 
         favor = favor - costForThis
+        spent = spent + costForThis
 
-        local kParams = {{}}
+        local kParams = {}
         kParams[PlayerOperations.PARAM_RESOLUTION_TYPE] = rHash
         kParams[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES] = votesForThis
         kParams[PlayerOperations.PARAM_RESOLUTION_OPTION] = option
         kParams[PlayerOperations.PARAM_RESOLUTION_SELECTION] = targetIdx
         UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE, kParams)
+        cast = cast + 1
     end
 
-    UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {{}})
+    UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {})
+    if resume then UI.RequestAction(ActionTypes.ACTION_ENDTURN) end
 
     -- The handler removes itself below; the end_turn gate checks this instead
     __civmcp_wc_voted_turn = Game.GetCurrentGameTurn()
     __civmcp_wc_votes = nil
     pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
     __civmcp_wc_handler = nil
+    return cast, spent
+end
+"""
+
+
+def build_cast_wc_votes_now() -> str:
+    """Cast the queued votes now if a World Congress session is in progress (InGame).
+
+    The registered Events.WorldCongressStage1 handler only fires when the
+    stage starts; if the session is already open (popup up, turn segment
+    TURNSEG_WORLDCONGRESS_1), it never fires and ACTION_ENDTURN resolves the
+    congress without our votes. This casts the votes queued by
+    build_register_wc_voter directly and resumes like OnAccept.
+
+    Prints one of: ``OK:WC_VOTES_CAST|resolutions|favor_spent``,
+    ``WC_ALREADY_VOTED``, ``WC_NO_VOTER``, ``WC_NOT_IN_PROGRESS``,
+    ``WC_SPECIAL_SESSION`` (stage 2, proposals; not handled here).
+    """
+    return f"""
+{_require_feature("world_congress")}
+local wc = Game.GetWorldCongress()
+if not wc then print("WC_NOT_IN_PROGRESS") print("{SENTINEL}") return end
+if __civmcp_wc_voted_turn == Game.GetCurrentGameTurn() then print("WC_ALREADY_VOTED") print("{SENTINEL}") return end
+local stage = nil
+local segKnown = pcall(function()
+    local seg = Game.GetCurrentTurnSegment()
+    if seg == DB.MakeHash("TURNSEG_WORLDCONGRESS_1") then stage = 1
+    elseif seg == DB.MakeHash("TURNSEG_WORLDCONGRESS_2") then stage = 2 end
+end)
+if not segKnown and wc:IsInSession() then stage = 1 end
+if stage == 2 then print("WC_SPECIAL_SESSION") print("{SENTINEL}") return end
+if stage ~= 1 then print("WC_NOT_IN_PROGRESS") print("{SENTINEL}") return end
+if __civmcp_wc_handler == nil or type(__civmcp_wc_cast) ~= "function" then
+    print("WC_NO_VOTER") print("{SENTINEL}") return
+end
+local cast, spent = __civmcp_wc_cast(__civmcp_wc_votes, true)
+print("OK:WC_VOTES_CAST|" .. cast .. "|" .. spent)
+print("{SENTINEL}")
+"""
+
+
+def build_register_wc_voter(votes: list[dict] | None = None) -> str:
+    """Register a one-shot Events.WorldCongressStage1 handler (InGame context).
+
+    The handler fires during WC turn-segment processing (inside ACTION_ENDTURN),
+    casts votes using the player's diplomatic favor, and submits.
+
+    Args:
+        votes: Optional list of agent preferences, each dict with keys:
+            hash (int): resolution type hash
+            option (int): 1 for A, 2 for B
+            target (int or str) - player ID for PlayerType resolutions, or raw
+                           value (number or identifier string) for non-player
+                           targets. The handler resolves this
+                           to the correct 0-based index at runtime.
+            votes (int): max votes to allocate
+            If None, handler uses default strategy: spread favor evenly,
+            option A, target 0.
+    """
+    # Build the Lua table literal for agent vote preferences
+    if votes:
+        entries = []
+        if not isinstance(votes, list):
+            raise ValueError("votes must be a JSON list of objects")
+        for v in votes:
+            if not isinstance(v, dict):
+                raise ValueError(f"Invalid vote entry {v!r}: expected an object")
+            # These come from agent-supplied JSON, so the tool schema has not
+            # checked their types, so coerce before they reach Lua.
+            h = lua_int(v.get("hash", v.get("resolution_hash", 0)), "hash")
+            o = lua_int(v.get("option", 1), "option")
+            t = _wc_target_literal(v.get("target", v.get("target_index", 0)))
+            n = lua_int(v.get("votes", v.get("num_votes", 5)), "votes")
+            entries.append(f'["{h}"] = {{o={o}, t={t}, v={n}}}')
+        prefs_lua = "{" + ", ".join(entries) + "}"
+    else:
+        prefs_lua = "nil"
+
+    return f"""
+{_require_feature("world_congress")}
+-- Clean up any stale handler
+if __civmcp_wc_handler then
+    pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
+    __civmcp_wc_handler = nil
+end
+
+__civmcp_wc_votes = {prefs_lua}
+{_WC_CAST_LUA}
+
+local function handler()
+    local wc = Game.GetWorldCongress()
+    if not wc or not wc:IsInSession() then return end
+    __civmcp_wc_cast(__civmcp_wc_votes, false)
 end
 
 __civmcp_wc_handler = handler
