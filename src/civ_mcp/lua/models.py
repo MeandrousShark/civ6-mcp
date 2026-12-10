@@ -534,6 +534,8 @@ class CombatEstimate:
     est_damage_to_attacker: int  # 0 for ranged
     defender_hp: int
     attacker_hp: int
+    damage_to_defender_range: tuple[int, int] = (0, 0)  # (min, max)
+    damage_to_attacker_range: tuple[int, int] = (0, 0)
 
 
 @dataclass

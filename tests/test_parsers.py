@@ -186,9 +186,11 @@ class TestParseCombat:
         assert result.is_ranged is False
         assert "Flanking +2" in result.modifiers
         assert "Fortified -4" in result.modifiers
-        # Equal CS: damage should be base (24) for both sides
-        assert result.est_damage_to_defender == 24
-        assert result.est_damage_to_attacker == 24
+        # Equal CS: average damage is 30 (24 + rand 0..12) for both sides
+        assert result.est_damage_to_defender == 30
+        assert result.est_damage_to_attacker == 30
+        assert result.damage_to_defender_range == (24, 36)
+        assert result.damage_to_attacker_range == (24, 36)
 
     def test_ranged_no_counter(self):
         line = "ESTIMATE|UNIT_ARCHER|UNIT_WARRIOR|25|20|1||100|100"
@@ -196,7 +198,37 @@ class TestParseCombat:
         assert result is not None
         assert result.is_ranged is True
         assert result.est_damage_to_attacker == 0  # ranged = no counter
-        assert result.est_damage_to_defender > 24  # attacker stronger
+        assert result.est_damage_to_defender > 30  # attacker stronger
+
+    def test_plus_ten_cs(self):
+        line = "ESTIMATE|UNIT_A|UNIT_B|30|20|0||100|100"
+        result = parse_combat_estimate([line], att_cs=30, def_cs=20)
+        assert result is not None
+        assert result.est_damage_to_defender == 45  # 30 * e^0.4 = 44.75
+        assert result.damage_to_defender_range == (36, 54)
+        assert result.est_damage_to_attacker == 20  # 30 * e^-0.4 = 20.11
+        assert result.damage_to_attacker_range == (16, 24)
+
+    def test_minus_ten_cs(self):
+        line = "ESTIMATE|UNIT_A|UNIT_B|20|30|0||100|100"
+        result = parse_combat_estimate([line], att_cs=20, def_cs=30)
+        assert result is not None
+        assert result.est_damage_to_defender == 20
+        assert result.est_damage_to_attacker == 45
+
+    def test_minimum_damage_is_one(self):
+        line = "ESTIMATE|UNIT_A|UNIT_B|10|400|0||100|100"
+        result = parse_combat_estimate([line], att_cs=10, def_cs=400)
+        assert result is not None
+        assert result.est_damage_to_defender == 1
+        assert result.damage_to_defender_range == (1, 1)
+
+    def test_minimum_damage_to_attacker(self):
+        line = "ESTIMATE|UNIT_A|UNIT_B|400|10|0||100|100"
+        result = parse_combat_estimate([line], att_cs=400, def_cs=10)
+        assert result is not None
+        assert result.est_damage_to_attacker == 1
+        assert result.damage_to_attacker_range == (1, 1)
 
     def test_no_estimate_line(self):
         assert parse_combat_estimate(["some other line"], att_cs=20, def_cs=20) is None

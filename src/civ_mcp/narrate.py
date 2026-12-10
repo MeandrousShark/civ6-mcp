@@ -435,6 +435,10 @@ def narrate_pathing_estimate(est: lq.PathingEstimate) -> str:
     )
 
 
+def _fmt_range(rng: tuple[int, int]) -> str:
+    return f" ({rng[0]}-{rng[1]})" if rng[0] != rng[1] else ""
+
+
 def narrate_combat_estimate(est: lq.CombatEstimate) -> str:
     atk_type = "Ranged" if est.is_ranged else "Melee"
     mods_str = ", ".join(est.modifiers) if est.modifiers else "none"
@@ -443,10 +447,14 @@ def narrate_combat_estimate(est: lq.CombatEstimate) -> str:
         f"  {est.attacker_type} (CS:{est.attacker_cs}, HP:{est.attacker_hp}) vs "
         f"{est.defender_type} (CS:{est.defender_cs}, HP:{est.defender_hp})",
         f"  Modifiers: {mods_str}",
-        f"  Est damage to defender: ~{est.est_damage_to_defender}",
+        f"  Est damage to defender: ~{est.est_damage_to_defender}"
+        f"{_fmt_range(est.damage_to_defender_range)}",
     ]
     if not est.is_ranged:
-        lines.append(f"  Est damage to attacker: ~{est.est_damage_to_attacker}")
+        lines.append(
+            f"  Est damage to attacker: ~{est.est_damage_to_attacker}"
+            f"{_fmt_range(est.damage_to_attacker_range)}"
+        )
     if est.est_damage_to_defender >= est.defender_hp:
         lines.append("  -> LIKELY KILL")
     elif not est.is_ranged and est.est_damage_to_attacker >= est.attacker_hp:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from civ_mcp.lua._helpers import (
     _LUA_RES_VISIBLE,
     SENTINEL,
@@ -497,7 +499,7 @@ def build_combat_estimate_query(unit_index: int, target_x: int, target_y: int) -
     """InGame context: gather combat stats for damage estimation (no attack executed).
 
     Includes: base CS, promotions, fortification, terrain (hills, forest/jungle),
-    river crossing, flanking bonus, and support bonus.
+    river defense, marsh/floodplains, flanking and support (Military Tradition).
     """
     return f"""
 {_lua_get_unit(unit_index)}
@@ -540,31 +542,106 @@ local defType = eInfo and eInfo.UnitType or "UNKNOWN"
 local defCS = eInfo and eInfo.Combat or 0
 local enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
 local myHP = unit:GetMaxDamage() - unit:GetDamage()
+-- Requirement data from the ruleset, indexed once, so promotion modifiers
+-- apply only when their SubjectRequirementSet holds for this fight.
+local tgtPlot = Map.GetPlot({target_x}, {target_y})
+local setTypes, setReqs, reqRows, reqArgs = {{}}, {{}}, {{}}, {{}}
+local reqDataOk = pcall(function()
+    for r in GameInfo.RequirementSets() do setTypes[r.RequirementSetId] = r.RequirementSetType end
+    for r in GameInfo.RequirementSetRequirements() do
+        local t = setReqs[r.RequirementSetId]
+        if not t then t = {{}}; setReqs[r.RequirementSetId] = t end
+        table.insert(t, r.RequirementId)
+    end
+    for r in GameInfo.Requirements() do reqRows[r.RequirementId] = r end
+    for a in GameInfo.RequirementArguments() do
+        local t = reqArgs[a.RequirementId]
+        if not t then t = {{}}; reqArgs[a.RequirementId] = t end
+        t[a.Name] = a.Value
+    end
+end)
+local function unitRow(u)
+    return GameInfo.Units[u:GetType()]
+end
+-- Three-valued: true, false, or nil when the requirement type is not modelled
+local setMet
+local function reqMet(reqId, ctx, depth)
+    local r = reqRows[reqId]
+    if not r or depth > 6 then return nil end
+    local a = reqArgs[reqId] or {{}}
+    local rt = r.RequirementType
+    local v = nil
+    if rt == "REQUIREMENT_PLAYER_IS_ATTACKING" then
+        v = ctx.attacking
+    elseif rt == "REQUIREMENT_COMBAT_TYPE_MATCHES" then
+        if a.CombatType == "COMBAT_RANGED" then v = ctx.ranged
+        elseif a.CombatType == "COMBAT_MELEE" then v = not ctx.ranged end
+    elseif rt == "REQUIREMENT_REQUIREMENTSET_IS_MET" then
+        v = setMet(a.RequirementSetId, ctx, depth + 1)
+    elseif rt == "REQUIREMENT_PLOT_HAS_ANY_DISTRICT" then
+        -- Combat plot is the defender's tile; a unit in the open has none
+        if tgtPlot then
+            local ok, d = pcall(function() return tgtPlot:GetDistrictType() end)
+            if ok and d ~= nil then v = (d >= 0) end
+        end
+    elseif rt == "REQUIREMENT_OPPONENT_UNIT_PROMOTION_CLASS_MATCHES" then
+        local row = unitRow(ctx.opponent)
+        if row then v = (row.PromotionClass == a.UnitPromotionClass) end
+    elseif rt == "REQUIREMENT_UNIT_PROMOTION_CLASS_MATCHES" then
+        local row = unitRow(ctx.subject)
+        if row then v = (row.PromotionClass == a.UnitPromotionClass) end
+    elseif rt == "REQUIREMENT_OPPONENT_UNIT_DOMAIN_MATCHES" then
+        local row = unitRow(ctx.opponent)
+        if row then v = (row.Domain == a.UnitDomain) end
+    elseif rt == "REQUIREMENT_PLOT_IS_HILLS" then
+        local sp = Map.GetPlot(ctx.subject:GetX(), ctx.subject:GetY())
+        if sp then v = sp:IsHills() end
+    end
+    if v ~= nil and (r.Inverse == true or r.Inverse == 1) then v = not v end
+    return v
+end
+setMet = function(setId, ctx, depth)
+    local reqs = setReqs[setId]
+    if not reqs then return nil end
+    local isAny = (setTypes[setId] == "REQUIREMENTSET_TEST_ANY")
+    local sawNil = false
+    for _, rid in ipairs(reqs) do
+        local v = reqMet(rid, ctx, depth)
+        if v == nil then sawNil = true
+        elseif isAny and v then return true
+        elseif (not isAny) and (not v) then return false end
+    end
+    if sawNil then return nil end
+    return not isAny
+end
 -- Build promotion -> CS bonus lookup table
 local promoBonuses = {{}}
 pcall(function()
+    local modArgs = {{}}
+    for arg in GameInfo.ModifierArguments() do
+        if arg.Name == "Amount" then modArgs[arg.ModifierId] = tonumber(arg.Value) or 0 end
+    end
     for pm in GameInfo.UnitPromotionModifiers() do
         local mod = GameInfo.Modifiers[pm.ModifierId]
         if mod and mod.ModifierType == "MODIFIER_UNIT_ADJUST_COMBAT_STRENGTH" then
-            for arg in GameInfo.ModifierArguments() do
-                if arg.ModifierId == pm.ModifierId and arg.Name == "Amount" then
-                    local val = tonumber(arg.Value) or 0
-                    if val ~= 0 then
-                        if not promoBonuses[pm.UnitPromotionType] then
-                            promoBonuses[pm.UnitPromotionType] = {{}}
-                        end
-                        table.insert(promoBonuses[pm.UnitPromotionType], {{
-                            amount = val,
-                            name = pm.ModifierId
-                        }})
-                    end
+            local val = modArgs[pm.ModifierId] or 0
+            if val ~= 0 then
+                if not promoBonuses[pm.UnitPromotionType] then
+                    promoBonuses[pm.UnitPromotionType] = {{}}
                 end
+                table.insert(promoBonuses[pm.UnitPromotionType], {{
+                    amount = val,
+                    name = pm.ModifierId,
+                    reqSet = mod.SubjectRequirementSetId
+                }})
             end
         end
     end
 end)
--- Sum promotion bonuses for a unit
-local function getPromoBonuses(u)
+-- Sum promotion bonuses for a unit in this fight. Modifiers whose conditions
+-- fail (wrong role, combat type, or target) are dropped; unmodelled
+-- requirement types still apply and are tagged "unverified".
+local function getPromoBonuses(u, ctx)
     local total = 0
     local parts = {{}}
     local exp = u:GetExperience()
@@ -574,9 +651,16 @@ local function getPromoBonuses(u)
             local ok, has = pcall(function() return exp:HasPromotion(promoRow.Index) end)
             if ok and has then
                 for _, info in ipairs(infos) do
-                    total = total + info.amount
-                    local short = info.name:gsub("MODIFIER_", "")
-                    table.insert(parts, short .. " " .. (info.amount > 0 and "+" or "") .. info.amount)
+                    local met = true
+                    if info.reqSet then
+                        if reqDataOk then met = setMet(info.reqSet, ctx, 0) else met = nil end
+                    end
+                    if met ~= false then
+                        total = total + info.amount
+                        local short = info.name:gsub("MODIFIER_", "")
+                        local tag = (met == nil) and " (unverified)" or ""
+                        table.insert(parts, short .. " " .. (info.amount > 0 and "+" or "") .. info.amount .. tag)
+                    end
                 end
             end
         end
@@ -588,13 +672,13 @@ local mods = {{}}
 local defModTotal = 0
 local attModTotal = 0
 -- Attacker promotion bonuses
-local attPromoBonus, attPromoMods = getPromoBonuses(unit)
+local attPromoBonus, attPromoMods = getPromoBonuses(unit, {{ subject = unit, opponent = enemy, attacking = true, ranged = isRanged }})
 if attPromoBonus ~= 0 then
     attModTotal = attModTotal + attPromoBonus
     for _, m in ipairs(attPromoMods) do table.insert(mods, "att " .. m) end
 end
 -- Defender promotion bonuses
-local defPromoBonus, defPromoMods = getPromoBonuses(enemy)
+local defPromoBonus, defPromoMods = getPromoBonuses(enemy, {{ subject = enemy, opponent = unit, attacking = false, ranged = isRanged }})
 if defPromoBonus ~= 0 then
     defModTotal = defModTotal + defPromoBonus
     for _, m in ipairs(defPromoMods) do table.insert(mods, "def " .. m) end
@@ -607,65 +691,80 @@ if ok1 and ft and ft > 0 then
     defModTotal = defModTotal + bonus
 end
 -- Defender on hills?
-local tgtPlot = Map.GetPlot({target_x}, {target_y})
 if tgtPlot and tgtPlot:IsHills() then
     table.insert(mods, "hills +3")
     defModTotal = defModTotal + 3
 end
--- Forest/jungle defense bonus
+-- Feature defense from GameInfo (forest/jungle +3, marsh/floodplains -2), with fallbacks
 if tgtPlot then
     local feat = tgtPlot:GetFeatureType()
     if feat >= 0 then
         local fInfo = GameInfo.Features[feat]
-        if fInfo and (fInfo.FeatureType == "FEATURE_FOREST" or fInfo.FeatureType == "FEATURE_JUNGLE") then
-            table.insert(mods, fInfo.FeatureType:gsub("FEATURE_",""):lower() .. " +3")
-            defModTotal = defModTotal + 3
+        local fallbacks = {{
+            FEATURE_FOREST = 3, FEATURE_JUNGLE = 3, FEATURE_MARSH = -2,
+            FEATURE_FLOODPLAINS = -2, FEATURE_FLOODPLAINS_GRASSLAND = -2,
+            FEATURE_FLOODPLAINS_PLAINS = -2,
+        }}
+        if fInfo then
+            local fv = fInfo.DefenseModifier
+            if fv == nil then fv = fallbacks[fInfo.FeatureType] end
+            if fv and fv ~= 0 then
+                table.insert(mods, fInfo.FeatureType:gsub("FEATURE_",""):lower() .. " " .. (fv > 0 and "+" or "") .. fv)
+                defModTotal = defModTotal + fv
+            end
         end
     end
 end
--- River crossing penalty (attacker crosses river for melee)
+-- River defense: defender gets +5 against melee attacking across a river
 if not isRanged and tgtPlot then
     local attPlot = Map.GetPlot(ux, uy)
     if attPlot and tgtPlot:IsRiverCrossingToPlot(attPlot) then
-        table.insert(mods, "river -2")
-        attModTotal = attModTotal - 2
+        table.insert(mods, "river +5")
+        defModTotal = defModTotal + 5
     end
 end
--- Flanking: count our units adjacent to defender (excluding attacker)
+-- Flanking and support need the Military Tradition civic (barbs/city-states may lack a civics tree)
+local milTrad = GameInfo.Civics["CIVIC_MILITARY_TRADITION"]
+local function hasMilTrad(pid)
+    if not milTrad then return false end
+    local ok, has = pcall(function() return Players[pid]:GetCulture():HasCivic(milTrad.Index) end)
+    return ok and has == true
+end
+-- Flanking: adjacent friendly land melee units (not ranged/recon/support/civilian), excluding attacker
 local flankBonus = 0
-if not isRanged then
-    local enemyOwner = enemy:GetOwner()
-    for dy = -1, 1 do for dx = -1, 1 do
-        if dx ~= 0 or dy ~= 0 then
-            local fx, fy = {target_x} + dx, {target_y} + dy
-            if not (fx == ux and fy == uy) then
-                local adjUnits = Map.GetUnitsAt(fx, fy)
-                if adjUnits then
-                    for adjU in adjUnits:Units() do
-                        if adjU:GetOwner() == me then
-                            local adjInfo = GameInfo.Units[adjU:GetType()]
-                            if adjInfo and (adjInfo.Combat or 0) > 0 then
-                                flankBonus = flankBonus + 2
-                            end
+if not isRanged and hasMilTrad(me) then
+    for dir = 0, DirectionTypes.NUM_DIRECTION_TYPES - 1 do
+        local adjPlot = Map.GetAdjacentPlot({target_x}, {target_y}, dir)
+        if adjPlot and not (adjPlot:GetX() == ux and adjPlot:GetY() == uy) then
+            local adjUnits = Map.GetUnitsAt(adjPlot:GetX(), adjPlot:GetY())
+            if adjUnits then
+                for adjU in adjUnits:Units() do
+                    if adjU:GetOwner() == me then
+                        local adjInfo = GameInfo.Units[adjU:GetType()]
+                        if adjInfo and (adjInfo.Combat or 0) > 0
+                            and (adjInfo.RangedCombat or 0) == 0
+                            and adjInfo.FormationClass == "FORMATION_CLASS_LAND_COMBAT"
+                            and adjInfo.PromotionClass ~= "PROMOTION_CLASS_RECON" then
+                            flankBonus = flankBonus + 2
                         end
                     end
                 end
             end
         end
-    end end
+    end
     if flankBonus > 0 then
         table.insert(mods, "flank +" .. flankBonus)
         attModTotal = attModTotal + flankBonus
     end
 end
--- Support: count defender's adjacent friendlies
+-- Support: defender's adjacent friendlies (defender's owner needs Military Tradition)
 local supportBonus = 0
-if not isRanged then
+if not isRanged and hasMilTrad(enemy:GetOwner()) then
     local enemyOwner = enemy:GetOwner()
-    for dy = -1, 1 do for dx = -1, 1 do
-        if dx ~= 0 or dy ~= 0 then
-            local sx, sy = {target_x} + dx, {target_y} + dy
-            local adjUnits = Map.GetUnitsAt(sx, sy)
+    for dir = 0, DirectionTypes.NUM_DIRECTION_TYPES - 1 do
+        local adjPlot = Map.GetAdjacentPlot({target_x}, {target_y}, dir)
+        if adjPlot then
+            local adjUnits = Map.GetUnitsAt(adjPlot:GetX(), adjPlot:GetY())
             if adjUnits then
                 for adjU in adjUnits:Units() do
                     if adjU:GetOwner() == enemyOwner and adjU ~= enemy then
@@ -677,7 +776,7 @@ if not isRanged then
                 end
             end
         end
-    end end
+    end
     if supportBonus > 0 then
         table.insert(mods, "support +" .. supportBonus)
         defModTotal = defModTotal + supportBonus
@@ -688,6 +787,13 @@ effAttCS = effAttCS + attModTotal
 print("ESTIMATE|" .. attType .. "|" .. defType .. "|" .. effAttCS .. "|" .. effDefCS .. "|" .. (isRanged and "1" or "0") .. "|" .. table.concat(mods, ";") .. "|" .. myHP .. "|" .. enemyHP)
 print("{SENTINEL}")
 """
+
+
+def _damage_range(diff: float) -> tuple[int, int, int]:
+    """Return (min, avg, max) combat damage for a CS difference."""
+    scale = math.exp(0.04 * diff)
+    lo, avg, hi = (max(1, round(b * scale)) for b in (24, 30, 36))
+    return lo, avg, hi
 
 
 def parse_combat_estimate(
@@ -705,19 +811,14 @@ def parse_combat_estimate(
             mods = [m for m in p[6].split(";") if m]
             my_hp = int(p[7])
             enemy_hp = int(p[8])
-            # Civ 6 damage formula: BASE * 10^((att-def)/30)
-
-            base_damage = 24
+            # Civ 6: (24 + rand 0..12) * e^(0.04 * CS diff), min 1
             if eff_att > 0 and eff_def > 0:
-                dmg_to_def = base_damage * (10 ** ((eff_att - eff_def) / 30))
+                dmg_to_def = _damage_range(eff_att - eff_def)
                 dmg_to_att = (
-                    base_damage * (10 ** ((eff_def - eff_att) / 30))
-                    if not is_ranged
-                    else 0
+                    (0, 0, 0) if is_ranged else _damage_range(eff_def - eff_att)
                 )
             else:
-                dmg_to_def = 0
-                dmg_to_att = 0
+                dmg_to_def = dmg_to_att = (0, 0, 0)
             return CombatEstimate(
                 attacker_type=p[1],
                 defender_type=p[2],
@@ -725,8 +826,10 @@ def parse_combat_estimate(
                 defender_cs=eff_def,
                 is_ranged=is_ranged,
                 modifiers=mods,
-                est_damage_to_defender=int(round(dmg_to_def)),
-                est_damage_to_attacker=int(round(dmg_to_att)),
+                est_damage_to_defender=dmg_to_def[1],
+                est_damage_to_attacker=dmg_to_att[1],
+                damage_to_defender_range=(dmg_to_def[0], dmg_to_def[2]),
+                damage_to_attacker_range=(dmg_to_att[0], dmg_to_att[2]),
                 defender_hp=enemy_hp,
                 attacker_hp=my_hp,
             )
