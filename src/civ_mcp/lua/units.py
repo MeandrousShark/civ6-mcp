@@ -1858,6 +1858,7 @@ def build_builder_tasks_query() -> str:
     return """
 local me = Game.GetLocalPlayer()
 local pCities = Players[me]:GetCities()
+local pRes = Players[me]:GetResources()
 
 -- Gather all builders with charges
 local builders = {}
@@ -1924,6 +1925,8 @@ for _, city in pCities:Members() do
                 local distIdx = plot:GetDistrictType()
                 local impIdx = plot:GetImprovementType()
                 local resIdx = plot:GetResourceType()
+                -- Unrevealed resources (e.g. aluminum before Radio) are hidden info
+                if resIdx >= 0 and not pRes:IsResourceVisible(resIdx) then resIdx = -1 end
 
                 -- Skip tiles with districts
                 if distIdx < 0 then
