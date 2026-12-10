@@ -301,6 +301,7 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_skip_remaining_units,
     build_skip_unit,
     build_sleep_unit,
+    build_friendly_players_query,
     build_threat_scan_query,
     build_unit_position_query,
     build_units_query,
@@ -311,6 +312,7 @@ from civ_mcp.lua.units import (  # noqa: F401
     parse_fog_neighbor_response,
     parse_pathing_estimate,
     parse_post_move_visibility,
+    parse_friendly_players,
     parse_threat_scan_response,
     parse_units_response,
 )

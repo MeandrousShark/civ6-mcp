@@ -872,7 +872,7 @@ for pid = 0, 63 do
         local isBarbarian = (pid == 63)
         -- Skip city-state units unless we're at war with them
         if not isMajor and not isBarbarian and not pDiplo:IsAtWarWith(pid) then
-            -- City-state, not at war — not a threat
+            -- City-state, not at war: not a threat
         else
         local ownerName = "Barbarian"
         if pid ~= 63 then
@@ -908,6 +908,36 @@ end -- close for pid
 if not found then print("NO_THREATS") end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
+
+
+def build_friendly_players_query() -> str:
+    """InGame: ids of allies and declared friends (not at war with us).
+
+    GetDiplomaticAI is nil in GameCore, so this cannot live in the threat scan.
+    """
+    return """
+local me = Game.GetLocalPlayer()
+local pDiplo = Players[me]:GetDiplomacy()
+for pid = 0, 62 do
+    if pid ~= me and Players[pid] and Players[pid]:IsAlive() and Players[pid]:IsMajor()
+        and not pDiplo:IsAtWarWith(pid) then
+        local ok, idx = pcall(function() return Players[pid]:GetDiplomaticAI():GetDiplomaticStateIndex(me) end)
+        if ok and (idx == 0 or idx == 1) then print("FRIEND|" .. pid) end
+    end
+end
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+
+
+def parse_friendly_players(lines: list[str]) -> set[int]:
+    out: set[int] = set()
+    for line in lines:
+        if line.startswith("FRIEND|"):
+            try:
+                out.add(int(line.split("|")[1]))
+            except (IndexError, ValueError):
+                pass
+    return out
 
 
 def build_fortify_unit(unit_index: int) -> str:

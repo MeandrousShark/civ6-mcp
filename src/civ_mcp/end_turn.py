@@ -1129,8 +1129,7 @@ async def execute_end_turn(gs: GameState) -> str:
     # Pre-turn threat scan (for fog-of-war direction tracking)
     threats_before: list[lq.ThreatInfo] = []
     try:
-        pre_threat_lines = await gs.conn.execute_read(lq.build_threat_scan_query())
-        threats_before = lq.parse_threat_scan_response(pre_threat_lines)
+        threats_before = await gs.get_threat_scan()
     except Exception:
         log.debug("Pre-turn threat scan failed", exc_info=True)
 

@@ -172,7 +172,17 @@ class GameState:
 
     async def get_threat_scan(self) -> list[lq.ThreatInfo]:
         lines = await self.conn.execute_read(lq.build_threat_scan_query())
-        return lq.parse_threat_scan_response(lines)
+        threats = lq.parse_threat_scan_response(lines)
+        # Allies and declared friends cannot declare war on us. Their state
+        # is only readable in InGame, so it is fetched separately.
+        try:
+            friends = lq.parse_friendly_players(
+                await self.conn.execute_write(lq.build_friendly_players_query())
+            )
+        except Exception:
+            log.debug("Friendly player lookup failed", exc_info=True)
+            return threats
+        return [t for t in threats if t.owner_id not in friends]
 
     async def get_pathing_estimate(
         self, unit_index: int, target_x: int, target_y: int
