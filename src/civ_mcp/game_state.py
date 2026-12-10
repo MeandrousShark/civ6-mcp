@@ -1093,75 +1093,46 @@ class GameState:
         return lq.parse_unit_promotions_response(lines)
 
     async def promote_unit(self, unit_id: int, promotion_type: str) -> str:
+        """Promote through the game's own PROMOTE command and verify it applied.
+
+        The command is queued, so the result is read back in later calls: the
+        promotion must be present and the unit level (or next-level XP) must
+        have advanced. A promotion without a level-up is what GameCore
+        SetPromotion used to leave behind.
+        """
         unit_index = unit_id % 65536
         lua = lq.build_promote_unit(unit_index, promotion_type)
-        lines = await self.conn.execute_read(lua)  # GameCore context
+        lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
-        # GameCore SetPromotion doesn't clear the InGame NEEDS_PROMOTION
-        # notification, which blocks end_turn until dismissed.
-        # Use XP-threshold formula (matching end_turn handler) to decide
-        # whether any unit still genuinely needs a promotion before dismissing.
-        if not result.startswith("Error"):
-            try:
-                await self.conn.execute_write(
-                    f"local me = Game.GetLocalPlayer(); "
-                    f"local anyNeed = false; "
-                    f"for i, u in Players[me]:GetUnits():Members() do "
-                    f"  if u:GetX() ~= -9999 then "
-                    f"    local ok, exp = pcall(function() return u:GetExperience() end); "
-                    f"    if ok and exp then "
-                    f"      local ui = GameInfo.Units[u:GetType()]; "
-                    f'      local promClass = ui and ui.PromotionClass or ""; '
-                    f'      if promClass ~= "" then '
-                    f"        local promoCount = 0; "
-                    f"        for p in GameInfo.UnitPromotions() do "
-                    f"          if p.PromotionClass == promClass and exp:HasPromotion(p.Index) then "
-                    f"            promoCount = promoCount + 1 "
-                    f"          end "
-                    f"        end; "
-                    f"        local t1 = exp:GetExperienceForNextLevel(); "
-                    f"        local xp = exp:GetExperiencePoints(); "
-                    f"        local needed = t1 * (promoCount + 1) * (promoCount + 2) / 2; "
-                    f"        if xp >= needed then "
-                    f"          anyNeed = true "
-                    f"        else "
-                    f"          local stored = 0; "
-                    f"          pcall(function() stored = exp:GetStoredPromotions() end); "
-                    f"          if stored > 0 then "
-                    f"            pcall(function() exp:ChangeStoredPromotions(-stored) end) "
-                    f"          end "
-                    f"        end "
-                    f"      end "
-                    f"    end "
-                    f"  end "
-                    f"  if anyNeed then break end "
-                    f"end; "
-                    f"if not anyNeed then "
-                    f"  local list = NotificationManager.GetList(me); "
-                    f"  if list then "
-                    f"    for _, nid in ipairs(list) do "
-                    f"      local e = NotificationManager.Find(me, nid); "
-                    f"      if e and not e:IsDismissed() then "
-                    f"        local bt = e:GetEndTurnBlocking(); "
-                    f"        if bt and bt == EndTurnBlockingTypes.ENDTURN_BLOCKING_UNIT_PROMOTION then "
-                    f"          pcall(function() NotificationManager.SendActivated(me, nid) end); "
-                    f"          pcall(function() NotificationManager.Dismiss(me, nid) end) "
-                    f"        else "
-                    f"          local tn = ''; "
-                    f"          pcall(function() tn = e:GetTypeName() end); "
-                    f"          if tn == 'NOTIFICATION_UNIT_PROMOTION_AVAILABLE' then "
-                    f"            pcall(function() NotificationManager.Dismiss(me, nid) end) "
-                    f"          end "
-                    f"        end "
-                    f"      end "
-                    f"    end "
-                    f"  end "
-                    f"end; "
-                    f'print("OK"); print("{lq.SENTINEL}")'
+        if result.startswith("Error"):
+            return result
+        before = lq.parse_promote_requested(result)
+        if before is None:
+            return f"Error: PROMOTE_UNKNOWN|Unexpected response: {result}"
+        level0, next0, _had, dmg0, name = before
+
+        state = None
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            state_lines = await self.conn.execute_write(
+                lq.build_unit_promotion_state(unit_index, promotion_type)
+            )
+            state = lq.parse_unit_promotion_state(state_lines)
+            if state is None:
+                continue
+            has, level, next_xp, dmg = state
+            if has and (level > level0 or next_xp > next0):
+                return (
+                    f"PROMOTED|{name}|level:{level0}->{level}"
+                    f"|next_xp:{next0}->{next_xp}|damage:{dmg0}->{dmg}"
                 )
-            except Exception:
-                pass  # non-fatal — end_turn blocker handler will catch it
-        return result
+        if state is None:
+            return f"Error: PROMOTION_NOT_VERIFIED|Could not read unit {unit_id} after the request"
+        has, level, next_xp, dmg = state
+        return (
+            f"Error: PROMOTION_NOT_APPLIED|{name} requested but the game did not apply it "
+            f"(has:{str(has).lower()} level:{level0}->{level} next_xp:{next0}->{next_xp})"
+        )
 
     # ------------------------------------------------------------------
     # City-state / Envoy methods (InGame context)

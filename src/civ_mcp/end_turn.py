@@ -920,7 +920,8 @@ async def execute_end_turn(gs: GameState) -> str:
                 # --- Stale promotion notifications ---
                 # GameCore SetPromotion doesn't consume XP or advance level,
                 # so CanPromote() perpetually returns TRUE. Use XP-threshold
-                # formula (matching promote_unit's post-promote dismiss) to
+                # formula (old promote_unit used SetPromotion; units promoted
+                # that way still need this) to
                 # determine if any unit genuinely has enough XP for another
                 # promotion: needed = T1 * (promoCount+1) * (promoCount+2) / 2
                 if blocking_type == "ENDTURN_BLOCKING_UNIT_PROMOTION":

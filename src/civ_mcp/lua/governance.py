@@ -380,52 +380,97 @@ print("{SENTINEL}")
 
 
 def build_promote_unit(unit_index: int, promotion_type: str) -> str:
-    """Apply a promotion to a unit (GameCore context).
+    """Request a unit promotion the way the game UI does (InGame context).
 
-    Uses GameCore SetPromotion because InGame RequestCommand(PROMOTE)
-    silently fails (persistent bug across Games 1, 4, and 5).
+    UnitPanel/UnitPromotionPopup get the offered promotions from
+    UnitManager.CanStartCommand(unit, PROMOTE, true, true) and pass the listed
+    value as PARAM_PROMOTION_TYPE to RequestCommand. GameCore SetPromotion
+    adds the promotion but never advances the unit level, so the game keeps
+    offering one. The engine applies its own promotion heal.
+
+    RequestCommand is queued: verify with build_unit_promotion_state in a
+    later call. Prints ``OK:PROMOTE_REQUESTED|level|next_xp|had|damage|name``.
     """
     lua_ident(promotion_type, "promotion_type")
     return f"""
-{_lua_get_unit_gamecore(unit_index)}
-local x, y = unit:GetX(), unit:GetY()
-if x == -9999 then {_bail("ERR:UNIT_CONSUMED")} end
+{_lua_get_unit(unit_index)}
+if unit:GetX() == -9999 then {_bail("ERR:UNIT_CONSUMED")} end
 local promo = GameInfo.UnitPromotions["{promotion_type}"]
 if promo == nil then {_bail(f"ERR:PROMOTION_NOT_FOUND|{promotion_type}")} end
 local exp = unit:GetExperience()
 if exp == nil then {_bail("ERR:NO_EXPERIENCE|Unit has no experience object")} end
--- XP-threshold gate: prevent infinite promotions from SetPromotion desync.
-local ui = GameInfo.Units[unit:GetType()]
-local promClass = ui and ui.PromotionClass or ""
-{_LUA_XP_THRESHOLD}
-if xp < xpNeeded then {_bail_lua('"ERR:INSUFFICIENT_XP|Have " .. xp .. " XP, need " .. xpNeeded .. " for promotion " .. (xpPromoCount + 1) .. " (have " .. xpPromoCount .. " already)"')} end
-local canPromote = false
-pcall(function() canPromote = exp:CanPromote(promo.Index) end)
-if not canPromote then {_bail("ERR:CANNOT_PROMOTE|Unit cannot receive this promotion (wrong class, missing prereq, or insufficient XP)")} end
-if exp:HasPromotion(promo.Index) then {_bail(f"ERR:ALREADY_HAS_PROMOTION|{promotion_type}")} end
-exp:SetPromotion(promo.Index)
-if not exp:HasPromotion(promo.Index) then {_bail("ERR:PROMOTION_FAILED|SetPromotion did not apply")} end
--- Sync engine state: zero out stored promotions so the engine stops
--- generating ENDTURN_BLOCKING_UNIT_PROMOTION notifications.
--- ChangeStoredPromotions(-1) is insufficient when stored > 1 (e.g. unit
--- earned enough XP for two promotions). Read the current count and zero it.
-local stored = 0
-pcall(function() stored = exp:GetStoredPromotions() end)
-if stored > 0 then
-    pcall(function() exp:ChangeStoredPromotions(-stored) end)
+local had = exp:HasPromotion(promo.Index)
+local value = nil
+local offered = {{}}
+local ok, canStart, tResults = pcall(UnitManager.CanStartCommand, unit, UnitCommandTypes.PROMOTE, true, true)
+if ok and canStart and tResults then
+    local list = tResults[UnitCommandResults.PROMOTIONS]
+    if list then
+        for _, item in pairs(list) do
+            -- The game lists row indexes; match the hash too in case that changes.
+            if item == promo.Index or item == promo.Hash then value = item end
+            local row = GameInfo.UnitPromotions[item]
+            table.insert(offered, row and row.UnitPromotionType or tostring(item))
+        end
+    end
 end
--- Verify: if stored is still > 0 after zeroing, log it for diagnostics
-local storedAfter = 0
-pcall(function() storedAfter = exp:GetStoredPromotions() end)
--- SetPromotion skips the engine's promotion heal, so apply it here.
--- The engine heals EXPERIENCE_PROMOTE_HEALED HP (50), not to full.
-local healRow = GameInfo.GlobalParameters["EXPERIENCE_PROMOTE_HEALED"]
-local heal = (healRow and tonumber(healRow.Value)) or 50
-pcall(function() unit:SetDamage(math.max(0, unit:GetDamage() - heal)) end)
-local promoName = Locale.Lookup(promo.Name)
-print("OK:PROMOTED|" .. promoName .. "|stored:" .. stored .. "->" .. storedAfter)
+if value == nil then
+    if had then {_bail(f"ERR:ALREADY_HAS_PROMOTION|{promotion_type}")} end
+    local names = #offered > 0 and table.concat(offered, ", ") or "none"
+    {_bail_lua('"ERR:CANNOT_PROMOTE|{0} is not offered by the game. Offered: " .. names'.format(promotion_type))}
+end
+local level = exp:GetLevel()
+local nextXp = exp:GetExperienceForNextLevel()
+local params = {{}}
+params[UnitCommandTypes.PARAM_PROMOTION_TYPE] = value
+UnitManager.RequestCommand(unit, UnitCommandTypes.PROMOTE, params)
+local promoName = Locale.Lookup(promo.Name):gsub("|", "/")
+print("OK:PROMOTE_REQUESTED|" .. level .. "|" .. nextXp .. "|" .. tostring(had) .. "|" .. unit:GetDamage() .. "|" .. promoName)
 print("{SENTINEL}")
 """
+
+
+def build_unit_promotion_state(unit_index: int, promotion_type: str) -> str:
+    """Read whether a unit has a promotion, its level, next-level XP and damage (InGame)."""
+    lua_ident(promotion_type, "promotion_type")
+    return f"""
+{_lua_get_unit(unit_index)}
+local promo = GameInfo.UnitPromotions["{promotion_type}"]
+if promo == nil then {_bail(f"ERR:PROMOTION_NOT_FOUND|{promotion_type}")} end
+local exp = unit:GetExperience()
+if exp == nil then {_bail("ERR:NO_EXPERIENCE|Unit has no experience object")} end
+print("PROMO_STATE|" .. tostring(exp:HasPromotion(promo.Index)) .. "|" .. exp:GetLevel() .. "|" .. exp:GetExperienceForNextLevel() .. "|" .. unit:GetDamage())
+print("{SENTINEL}")
+"""
+
+
+def parse_promote_requested(result: str) -> tuple[int, int, bool, int, str] | None:
+    """Parse ``PROMOTE_REQUESTED|level|next_xp|had|damage|name`` (after the OK: prefix)."""
+    parts = result.split("|")
+    if len(parts) < 6 or parts[0] != "PROMOTE_REQUESTED":
+        return None
+    try:
+        return (
+            int(parts[1]),
+            int(parts[2]),
+            parts[3] == "true",
+            int(parts[4]),
+            "|".join(parts[5:]),
+        )
+    except ValueError:
+        return None
+
+
+def parse_unit_promotion_state(lines: list[str]) -> tuple[bool, int, int, int] | None:
+    """Parse ``PROMO_STATE|has|level|next_xp|damage``."""
+    for line in lines:
+        if line.startswith("PROMO_STATE|"):
+            parts = line.split("|")
+            try:
+                return parts[1] == "true", int(parts[2]), int(parts[3]), int(parts[4])
+            except (IndexError, ValueError):
+                return None
+    return None
 
 
 def build_city_states_query() -> str:
