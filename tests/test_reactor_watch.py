@@ -113,6 +113,10 @@ def test_tripwire_thresholds_and_recommission_in_progress():
     rep = sn.build_report(_snap([_r("A", 12, cid=1)], cities), None, None)
     assert not [w for w in rep["tripwires"] if w["kind"] == "REACTOR_RISK"]
     assert "Reactors: A age 12" in sn.render(rep)
+    # live reactor rows carry the full city id, not the % 65536 form
+    rep = sn.build_report(_snap([_r("A", 12, cid=458758)],
+                                [dict(cities[0], city_id=458758)]), None, None)
+    assert not [w for w in rep["tripwires"] if w["kind"] == "REACTOR_RISK"]
     assert "Reactors:" not in sn.render(sn.build_report(_snap([]), None, None))
 
 

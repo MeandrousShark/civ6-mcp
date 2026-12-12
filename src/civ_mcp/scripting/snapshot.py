@@ -686,7 +686,7 @@ def _tripwires(cur: dict, diff: list[dict], civs: dict[Any, dict]) -> list[dict]
         and isinstance(c.get("city_id"), int)
     }
     for r in cur.get("reactors") or []:
-        if reactor_at_risk(r["age"], r["threshold"]) and r["city_id"] not in recommissioning:
+        if reactor_at_risk(r["age"], r["threshold"]) and r["city_id"] % 65536 not in recommissioning:
             wires.append(
                 {
                     "kind": "REACTOR_RISK",
