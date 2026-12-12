@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from civ_mcp.lua._helpers import _LUA_COMPAT, _LUA_VICTORY_ENABLED, SENTINEL, _int
 from civ_mcp.lua.models import (
     DemographicEntry,
@@ -9,6 +11,171 @@ from civ_mcp.lua.models import (
     VictoryPlayerProgress,
     VictoryProgress,
 )
+
+
+log = logging.getLogger(__name__)
+
+
+def _num(s: str) -> int | float:
+    """Parse "12", "12.0" or "33.5" (light years can be fractional)."""
+    v = float(s)
+    return int(v) if v == int(v) else v
+
+
+SPACE_PROJECT_LABELS = ("Satellite", "Moon", "Mars", "Exoplanet")
+
+# Lua fragment: spaceDone(player) -> "e,m,b,x" flags (1 done, 0 not, ? unknown), count.
+# Uses GetNumProjectsAdvanced like the game's own WorldRankings screen;
+# GetScienceVictoryPoints is the Exoplanet ship's travel (light years), not projects.
+_LUA_SPACE_PROJECTS = """
+local SPACE_PROJECTS = {
+    {"PROJECT_LAUNCH_EARTH_SATELLITE"},
+    {"PROJECT_LAUNCH_MOON_LANDING"},
+    {"PROJECT_LAUNCH_MARS_BASE", "PROJECT_LAUNCH_MARS_COLONY"},
+    {"PROJECT_LAUNCH_EXOPLANET_EXPEDITION"},
+}
+local function spaceDone(pl)
+    local flags, n = {}, 0
+    for _, names in ipairs(SPACE_PROJECTS) do
+        local v = "?"
+        for _, nm in ipairs(names) do
+            local row = GameInfo.Projects[nm]
+            if row then
+                local ok, c = pcall(function() return pl:GetStats():GetNumProjectsAdvanced(row.Index) end)
+                if ok and type(c) == "number" then v = (c > 0) and "1" or "0" end
+                break
+            end
+        end
+        if v == "1" then n = n + 1 end
+        table.insert(flags, v)
+    end
+    return table.concat(flags, ","), n
+end
+local function spaceTravel(pl)
+    local ly, need = 0, 0
+    pcall(function() ly = pl:GetStats():GetScienceVictoryPoints() end)
+    pcall(function() need = pl:GetStats():GetScienceVictoryPointsTotalNeeded() end)
+    return ly or 0, need or 0
+end
+"""
+
+
+def build_space_race_query() -> str:
+    """InGame: space projects done and Exoplanet travel for every known major.
+
+    Prints SPACEDONE|pid|name|e,m,b,x|lightyears|needed. Flags are 1/0/?
+    for Satellite, Moon, Mars, Exoplanet.
+    """
+    return (
+        """
+local me = Game.GetLocalPlayer()
+local pDiplo = Players[me]:GetDiplomacy()
+"""
+        + _LUA_SPACE_PROJECTS
+        + """
+print("SPACEME|" .. me)
+for i = 0, 62 do
+    local p = Players[i]
+    if p and p:IsMajor() and p:IsAlive() and (i == me or pDiplo:HasMet(i)) then
+        local flags = spaceDone(p)
+        local ly, need = spaceTravel(p)
+        local name = Locale.Lookup(PlayerConfigurations[i]:GetCivilizationShortDescription()):gsub("|", "/")
+        print("SPACEDONE|" .. i .. "|" .. name .. "|" .. flags .. "|" .. ly .. "|" .. need)
+    end
+end
+print("{SENTINEL}")
+"""
+    ).replace("{SENTINEL}", SENTINEL)
+
+
+def parse_space_flags(text: str) -> list[bool | None]:
+    """"1,0,?,0" -> [True, False, None, False]; always 4 entries."""
+    vals = text.split(",")
+    out: list[bool | None] = []
+    for i in range(4):
+        v = vals[i] if i < len(vals) else "?"
+        out.append(True if v == "1" else False if v == "0" else None)
+    return out
+
+
+def parse_space_race(lines: list[str]) -> list[dict]:
+    """Parse SPACEDONE| lines into dicts with done flags (True/False/None).
+
+    Each row has "me": True for our own player when a SPACEME| line is present.
+    """
+    rows: list[dict] = []
+    me_id = None
+    for line in lines:
+        if line.startswith("SPACEME|"):
+            try:
+                me_id = int(line.split("|")[1])
+            except (ValueError, IndexError):
+                pass
+    for line in lines:
+        if not line.startswith("SPACEDONE|"):
+            continue
+        p = line.split("|")
+        if len(p) < 6:
+            log.warning("Short SPACEDONE line: %r", line)
+            continue
+        try:
+            done = parse_space_flags(p[3])
+            rows.append(
+                {
+                    "player_id": int(p[1]),
+                    "name": p[2],
+                    "done": done,
+                    "count": sum(1 for d in done if d),
+                    "lightyears": _num(p[4]),
+                    "needed": _num(p[5]),
+                    "me": me_id is not None and int(p[1]) == me_id,
+                }
+            )
+        except ValueError:
+            log.warning("Unparseable SPACEDONE line: %r", line)
+            continue
+    return rows
+
+
+def space_flags_known(rows: list[dict]) -> bool:
+    """True if at least one project flag was actually read (not all unknown)."""
+    return any(d is not None for r in rows for d in r["done"])
+
+
+def space_threat_events(rows: list[dict]) -> list[tuple[int, str]]:
+    """(priority, message) warnings for rivals' space progress."""
+    out: list[tuple[int, str]] = []
+    for r in rows:
+        if r.get("me"):
+            continue
+        done = r["done"]
+        names = space_project_names(done)
+        if not names and r["lightyears"] <= 0:
+            continue
+        who, have = r["name"], f"{len(names)}/4 ({', '.join(names)})"
+        if done[3] or r["lightyears"] > 0:
+            out.append(
+                (
+                    1,
+                    f"!! SCIENCE VICTORY IMMINENT: {who} launched the Exoplanet "
+                    f"Expedition ({r['lightyears']}/{r['needed']} light years travelled)!",
+                )
+            )
+        elif done[2] or len(names) >= 3:
+            out.append(
+                (
+                    1,
+                    f"!! SPACE RACE: {who} has {have} space projects, "
+                    "Exoplanet Expedition is next!",
+                )
+            )
+        else:
+            out.append((2, f"Space race: {who} has {have} space projects."))
+    return out
+
+
+def space_project_names(done: list[bool | None]) -> list[str]:
+    return [lbl for lbl, d in zip(SPACE_PROJECT_LABELS, done) if d]
 
 
 def build_victory_proximity_query() -> str:
@@ -50,13 +217,7 @@ for i = 0, 62 do
                 local cfg = PlayerConfigurations[i]
                 print("DIPLO_THREAT|" .. Locale.Lookup(cfg:GetCivilizationShortDescription()) .. "|" .. dvp)
             end
-            local okSvp, svp = pcall(function() return p:GetStats():GetScienceVictoryPoints() end)
-            if okSvp and svp and svp > 0 then
-                local cfg = PlayerConfigurations[i]
-                local needed = 50
-                pcall(function() needed = p:GetStats():GetScienceVictoryPointsTotalNeeded() end)
-                print("SCI_THREAT|" .. Locale.Lookup(cfg:GetCivilizationShortDescription()) .. "|" .. svp .. "|" .. needed)
-            end
+
         end
     end
 end
@@ -87,6 +248,7 @@ def build_victory_progress_query() -> str:
 local me = Game.GetLocalPlayer()
 local pDiplo = Players[me]:GetDiplomacy()
 local pCul = Players[me]:GetCulture()
+{_LUA_SPACE_PROJECTS}
 
 local dPop, dMil, dFood, dGold, dLand, dProd = {{}}, {{}}, {{}}, {{}}, {{}}, {{}}
 for i = 0, 62 do
@@ -123,6 +285,8 @@ for i = 0, 62 do
             end
             print("PLAYER|" .. i .. "|" .. name .. "|" .. p:GetScore() .. "|" .. sciVP .. "|" .. sciNeeded .. "|" .. diploVP .. "|" .. tourism .. "|" .. milStr .. "|" .. techs .. "|" .. civics .. "|" .. relCities .. "|" .. stay .. "|" .. tostring(hasRel) .. "|" .. nCities .. "|" .. string.format("%.1f", pSci) .. "|" .. string.format("%.1f", pCulYield) .. "|" .. string.format("%.1f", pGold2))
             print("SPACE|" .. name .. "|" .. spaceports .. "|" .. sciVP .. "/" .. sciNeeded)
+            local sFlags = spaceDone(p)
+            print("SPACEDONE|" .. i .. "|" .. name .. "|" .. sFlags .. "|" .. sciVP .. "|" .. sciNeeded)
             if i == me then
                 -- Space project chain detail (our player only)
                 local spaceChain = {{}}
@@ -173,7 +337,9 @@ for i = 0, 62 do
                             end
                         end
                         if not building then
-                            if completedCount < sciVP then
+                            local adv = 0
+                            pcall(function() adv = st:GetNumProjectsAdvanced(projRow.Index) end)
+                            if adv > 0 then
                                 status = "completed"
                                 completedCount = completedCount + 1
                             elseif hasTech then
@@ -296,8 +462,8 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
                     player_id=int(p[1]),
                     name=p[2],
                     score=_int(p[3]),
-                    science_vp=_int(p[4]),
-                    science_vp_needed=_int(p[5]),
+                    science_vp=_num(p[4]),
+                    science_vp_needed=_num(p[5]),
                     diplomatic_vp=_int(p[6]),
                     tourism=_int(p[7]),
                     military_strength=_int(p[8]),
@@ -312,6 +478,13 @@ def parse_victory_progress_response(lines: list[str]) -> VictoryProgress:
                     gold_yield=float(p[17]) if len(p) > 17 else 0.0,
                 )
             )
+        elif line.startswith("SPACEDONE|"):
+            sd = parse_space_race([line])
+            if sd:
+                for pl in players:
+                    if pl.player_id == sd[0]["player_id"]:
+                        pl.space_done = sd[0]["done"]
+                        break
         elif line.startswith("SPACE|"):
             p = line.split("|")
             if len(p) >= 4:

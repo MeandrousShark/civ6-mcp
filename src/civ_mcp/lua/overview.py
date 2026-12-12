@@ -135,7 +135,11 @@ if Game.GetEras then
     local eraScore = eraManager:GetPlayerCurrentScore(id)
     local darkThresh = eraManager:GetPlayerDarkAgeThreshold(id)
     local goldenThresh = eraManager:GetPlayerGoldenAgeThreshold(id)
-    print("ERA|" .. eraName .. "|" .. eraScore .. "|" .. darkThresh .. "|" .. goldenThresh)
+    -- Turns to era end as the UI shows it (countdown + 1; -1 = not started).
+    local turnsLeft = 0
+    local okC, cd = pcall(function() return eraManager:GetNextEraCountdown() end)
+    if okC and type(cd) == "number" and cd >= 0 then turnsLeft = cd + 1 end
+    print("ERA|" .. eraName .. "|" .. eraScore .. "|" .. darkThresh .. "|" .. goldenThresh .. "|" .. turnsLeft)
 end
 local maxTurns = GameConfiguration.GetValue("GAME_MAX_TURNS") or 0
 print("MAXTURNS|" .. maxTurns)
@@ -508,6 +512,7 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
     era_score = 0
     era_dark_threshold = 0
     era_golden_threshold = 0
+    era_turns_left = 0
     max_turns = 0
     difficulty = ""
     unit_breakdown: dict[str, int] | None = None
@@ -556,6 +561,7 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
                 era_score = int(ep[2])
                 era_dark_threshold = int(ep[3])
                 era_golden_threshold = int(ep[4])
+                era_turns_left = _int(ep[5]) if len(ep) > 5 else 0
         elif line.startswith("MAXTURNS|"):
             ep = line.split("|")
             if len(ep) >= 2:
@@ -621,6 +627,7 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
         era_score=era_score,
         era_dark_threshold=era_dark_threshold,
         era_golden_threshold=era_golden_threshold,
+        era_turns_left=era_turns_left,
         max_turns=max_turns,
         difficulty=difficulty,
         game_speed=game_speed,

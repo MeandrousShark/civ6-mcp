@@ -43,6 +43,7 @@ _DELIBERATE_ACTION = frozenset(
         "spy_action",
         "set_city_production",
         "purchase_tile",
+        "swap_tile",
     }
 )
 

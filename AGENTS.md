@@ -191,6 +191,8 @@ Builders repair tile improvements. Pillaged **district buildings** (Workshop, Ar
 
 `get_cities` shows unimproved resource tiles and pillaged improvements/districts per city — use this to prioritize builder work without needing to scan `get_map_area` manually.
 
+Citizens: `get_citizen_audit(city_id=None)` shows per-city focus, food surplus and the worst worked vs best free tiles (flags SWAP). `lock_tile(city_id, x, y, lock=True)` locks a citizen on a tile (`lock=False` unlocks). `set_city_focus(city_id, "food,production")` takes a comma list.
+
 Military Engineers (requires Encampment + Armory): `build_route` builds a railroad on the current tile (no charges consumed; costs 1 Iron + 1 Coal per tile). `improve` with `IMPROVEMENT_FORT` or `IMPROVEMENT_AIRSTRIP` uses charges. Building a railroad consumes all movement — one tile per engineer per turn.
 
 | Other unit tools | |
@@ -244,6 +246,7 @@ Wonders — high-production cities can slot these between infrastructure. Use `g
 **Purchasing:** `purchase_item(city_id, item_type, item_name)` — buy units or buildings instantly with gold (default) or faith (`yield_type="YIELD_FAITH"`). `get_city_production` shows purchasable items and costs.
 
 **Tiles:** `get_purchasable_tiles(city_id)` → `purchase_tile(city_id, x, y)` — buy border tiles with gold for strategic resources or district placement.
+`get_tile_swap_audit` finds tiles another of your cities could work; `swap_tile(city_id, x, y)` moves one of your tiles to that city for free (omit x/y to list targets). National Parks need all 4 tiles in one city.
 
 ## District Placement
 

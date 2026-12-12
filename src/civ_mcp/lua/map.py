@@ -25,7 +25,9 @@ from civ_mcp.lua.models import (
     StaticMapDump,
     StaticMapTile,
     StrategicMapData,
+    SwappableTile,
     TileInfo,
+    TileSwapAuditRow,
     UnclaimedResource,
     WonderPlacement,
 )
@@ -850,6 +852,228 @@ CityManager.RequestCommand(pCity, CityCommandTypes.PURCHASE, tParams)
 print("OK:TILE_PURCHASED|({x},{y})|cost:" .. cost)
 print("{SENTINEL}")
 """
+
+
+def build_swap_tile_targets(city_id: int) -> str:
+    """List tiles a city can take from another of our cities (InGame context)."""
+    return f"""
+{_lua_get_city(city_id)}
+if CityCommandTypes.SWAP_TILE_OWNER == nil then {_bail("ERR:SWAP_UNAVAILABLE|This ruleset has no tile swapping")} end
+local tParams = {{}}
+tParams[CityCommandTypes.PARAM_SWAP_TILE_OWNER] = true
+local okT, targets = pcall(function()
+    return CityManager.GetCommandTargets(pCity, CityCommandTypes.SWAP_TILE_OWNER, tParams)
+end)
+if not okT then {_bail("ERR:TARGETS_QUERY_FAILED|Could not read the swap targets")} end
+-- no targets is a normal, empty result
+local plots = targets and targets[CityCommandResults.PLOTS] or {{}}
+for _, idx in ipairs(plots) do
+    local plot = Map.GetPlotByIndex(idx)
+    if plot then
+        local ownerName, dist = "", -1
+        local oc = Cities.GetPlotPurchaseCity(plot)
+        if oc ~= nil then
+            ownerName = (Locale.Lookup(oc:GetName()):gsub("|", "/"))
+            dist = Map.GetPlotDistance(oc:GetX(), oc:GetY(), plot:GetX(), plot:GetY())
+        end
+        print("STILE|" .. plot:GetX() .. "," .. plot:GetY() .. "|" .. ownerName .. "|" .. dist)
+    end
+end
+print("{SENTINEL}")
+"""
+
+
+def build_swap_tile(city_id: int, x: int, y: int) -> str:
+    """Request a tile swap to a city if the tile is a valid target (InGame context)."""
+    x, y = int(x), int(y)
+    return f"""
+{_lua_get_city(city_id)}
+if CityCommandTypes.SWAP_TILE_OWNER == nil then {_bail("ERR:SWAP_UNAVAILABLE|This ruleset has no tile swapping")} end
+local plot = Map.GetPlot({x}, {y})
+if plot == nil then {_bail(f"ERR:NO_TILE|No tile at ({x},{y})")} end
+local tParams = {{}}
+tParams[CityCommandTypes.PARAM_SWAP_TILE_OWNER] = true
+local okT, targets = pcall(function()
+    return CityManager.GetCommandTargets(pCity, CityCommandTypes.SWAP_TILE_OWNER, tParams)
+end)
+if not okT then {_bail("ERR:TARGETS_QUERY_FAILED|Could not read the swap targets")} end
+local plots = targets and targets[CityCommandResults.PLOTS] or {{}}
+local pIdx = plot:GetIndex()
+local found = false
+for _, idx in ipairs(plots) do if idx == pIdx then found = true end end
+if not found then {_bail(f"ERR:NOT_SWAPPABLE|Tile ({x},{y}) is not a valid swap target for this city (use swap_tile without x/y to list them)")} end
+local ownerName = ""
+local oc = Cities.GetPlotPurchaseCity(plot)
+if oc ~= nil then ownerName = (Locale.Lookup(oc:GetName()):gsub("|", "/")) end
+local rParams = {{}}
+rParams[CityCommandTypes.PARAM_SWAP_TILE_OWNER] = true
+rParams[CityCommandTypes.PARAM_X] = {x}
+rParams[CityCommandTypes.PARAM_Y] = {y}
+CityManager.RequestCommand(pCity, CityCommandTypes.SWAP_TILE_OWNER, rParams)
+print("OK:SWAP_REQUESTED|" .. ownerName .. "|" .. (Locale.Lookup(pCity:GetName()):gsub("|", "/")))
+print("{SENTINEL}")
+"""
+
+
+def build_tile_owner_query(x: int, y: int) -> str:
+    """Print the city that owns a tile now: OWNER|city_index|name (InGame context)."""
+    x, y = int(x), int(y)
+    return f"""
+local plot = Map.GetPlot({x}, {y})
+if plot == nil then {_bail("ERR:NO_TILE|No such tile")} end
+local oc = Cities.GetPlotPurchaseCity(plot)
+if oc == nil then print("OWNER|-1|") else print("OWNER|" .. oc:GetID() .. "|" .. (Locale.Lookup(oc:GetName()):gsub("|", "/"))) end
+print("{SENTINEL}")
+"""
+
+
+def parse_swappable_tiles(lines: list[str]) -> list[SwappableTile]:
+    """Parse STILE| lines from build_swap_tile_targets."""
+    out: list[SwappableTile] = []
+    for line in lines:
+        if not line.startswith("STILE|"):
+            continue
+        parts = line.split("|")
+        try:
+            x, y = parts[1].split(",")
+            out.append(SwappableTile(int(x), int(y), parts[2], int(parts[3])))
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+def parse_tile_owner(lines: list[str]) -> tuple[int, str] | None:
+    """Parse the OWNER| line: (city index or -1, city name)."""
+    for line in lines:
+        if line.startswith("OWNER|"):
+            parts = line.split("|")
+            try:
+                return int(parts[1]), "|".join(parts[2:])
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def build_tile_swap_audit_query() -> str:
+    """Find our tiles outside their owner's work range (distance > 3) that another
+    of our cities has within range, and whether that city can swap them (InGame)."""
+    return f"""
+local me = Game.GetLocalPlayer()
+local pRes = Players[me]:GetResources()
+local cities = {{}}
+for _, c in Players[me]:GetCities():Members() do table.insert(cities, c) end
+local function clean(s) local r = tostring(s):gsub("|", "/") return r end
+-- swappable[cityId] = set of plot indices, or false if the query failed (unknown)
+local swappable = {{}}
+for _, c in ipairs(cities) do
+    local set = false
+    if CityCommandTypes.SWAP_TILE_OWNER ~= nil then
+        local tParams = {{}}
+        tParams[CityCommandTypes.PARAM_SWAP_TILE_OWNER] = true
+        local ok, r = pcall(function()
+            return CityManager.GetCommandTargets(c, CityCommandTypes.SWAP_TILE_OWNER, tParams)
+        end)
+        if ok then
+            -- no result or no PLOTS means no targets: a normal empty set
+            set = {{}}
+            local plots = r and r[CityCommandResults.PLOTS]
+            if plots then for _, idx in ipairs(plots) do set[idx] = true end end
+        end
+    end
+    swappable[c:GetID()] = set
+end
+local function swapState(cityId, plot)
+    local set = swappable[cityId]
+    if set == false then return "?" end
+    return set[plot:GetIndex()] and "1" or "0"
+end
+local function flooded(plot)
+    local ok, v = pcall(function() return TerrainManager.IsFlooded(plot) end)
+    if ok and v == true then return 1 end
+    local ok2, v2 = pcall(function() return TerrainManager.IsSubmerged(plot) end)
+    if ok2 and v2 == true then return 1 end
+    return 0
+end
+local seen = {{}}
+for _, cand in ipairs(cities) do
+    local cx, cy = cand:GetX(), cand:GetY()
+    for dy = -3, 3 do for dx = -3, 3 do
+        local plot = Map.GetPlot(cx + dx, cy + dy)
+        if plot and plot:GetOwner() == me and not seen[plot:GetIndex()] then
+            seen[plot:GetIndex()] = true
+            local oc = Cities.GetPlotPurchaseCity(plot)
+            if oc ~= nil and oc:GetOwner() == me then
+                local px, py = plot:GetX(), plot:GetY()
+                local od = Map.GetPlotDistance(oc:GetX(), oc:GetY(), px, py)
+                if od > 3 then
+                    local resName, impName = "", ""
+                    local resIdx = plot:GetResourceType()
+                    if resIdx >= 0 and pRes:IsResourceVisible(resIdx) then
+                        local rInfo = GameInfo.Resources[resIdx]
+                        if rInfo then resName = clean(Locale.Lookup(rInfo.Name)) end
+                    end
+                    local impIdx = plot:GetImprovementType()
+                    if impIdx >= 0 then
+                        local iInfo = GameInfo.Improvements[impIdx]
+                        if iInfo then impName = clean(Locale.Lookup(iInfo.Name)) end
+                    end
+                    local water = plot:IsWater() and 1 or 0
+                    local fl = flooded(plot)
+                    for _, c in ipairs(cities) do
+                        if c:GetID() ~= oc:GetID() then
+                            local cd = Map.GetPlotDistance(c:GetX(), c:GetY(), px, py)
+                            if cd <= 3 then
+                                print("AUDIT|" .. px .. "," .. py .. "|" .. clean(Locale.Lookup(oc:GetName())) .. "|" .. od
+                                    .. "|" .. clean(Locale.Lookup(c:GetName())) .. "|" .. c:GetID() .. "|" .. cd
+                                    .. "|" .. swapState(c:GetID(), plot)
+                                    .. "|" .. plot:GetYield(0) .. "," .. plot:GetYield(1) .. "," .. plot:GetYield(2)
+                                    .. "|" .. resName .. "|" .. impName .. "|" .. water .. "|" .. fl)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end end
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_tile_swap_audit(lines: list[str]) -> list[TileSwapAuditRow]:
+    """Parse AUDIT| lines from build_tile_swap_audit_query."""
+    out: list[TileSwapAuditRow] = []
+    for line in lines:
+        if not line.startswith("AUDIT|"):
+            continue
+        parts = line.split("|")
+        if len(parts) < 13:
+            continue
+        try:
+            x, y = parts[1].split(",")
+            f, p, g = (int(v) for v in parts[8].split(","))
+            out.append(
+                TileSwapAuditRow(
+                    x=int(x),
+                    y=int(y),
+                    owner_city=parts[2],
+                    owner_distance=int(parts[3]),
+                    candidate_city=parts[4],
+                    candidate_city_id=int(parts[5]),
+                    candidate_distance=int(parts[6]),
+                    swappable={"1": True, "0": False}.get(parts[7]),
+                    food=f,
+                    production=p,
+                    gold=g,
+                    resource=parts[9],
+                    improvement=parts[10],
+                    is_water=parts[11] == "1",
+                    is_flooded=parts[12] == "1",
+                )
+            )
+        except (ValueError, IndexError):
+            continue
+    return out
 
 
 def parse_map_response(lines: list[str]) -> list[TileInfo]:

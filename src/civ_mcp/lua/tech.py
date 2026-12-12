@@ -189,6 +189,88 @@ print("{SENTINEL}")
     )
 
 
+def _can_guard(name: str, player_method: str, can_method: str, err_label: str) -> str:
+    """Lua: bail when the game says the tech/civic can't be chosen right now.
+
+    Setting one that fails CanResearch/CanProgress "succeeds" but leaves the
+    end-turn blocker up. An API that is missing or errors does not block.
+    """
+    verb = "researched" if can_method == "CanResearch" else "progressed"
+    msg = (
+        f"ERR:NOT_AVAILABLE|{name} cannot be {verb} right now "
+        f"({can_method} is false: missing prerequisites or not unlocked yet). "
+        f"Pick one from get_tech_civics."
+    )
+    return (
+        f"local okCan, canDo = pcall(function() "
+        f"return Players[id]:{player_method}():{can_method}(idx) end)\n"
+        f"if okCan and canDo == false then {_bail(msg)} end"
+    )
+
+
+def build_progressable_query() -> str:
+    """InGame: which civics can be progressed and techs researched right now.
+
+    GameCore's CanResearch/prereq scans list Future-era civics that the UI
+    refuses (CanProgress false). Prints ``CANDO|civics|techs`` (1 when that
+    API worked), then ``CANCIVIC|type`` and ``CANTECH|type`` rows.
+    """
+    return """
+local id = Game.GetLocalPlayer()
+local cu = Players[id]:GetCulture()
+local te = Players[id]:GetTechs()
+local okC, okT = 1, 1
+local rows = {}
+for civic in GameInfo.Civics() do
+    local ok, can = pcall(function() return cu:CanProgress(civic.Index) end)
+    if not ok or can == nil then okC = 0 break end
+    if can then table.insert(rows, "CANCIVIC|" .. civic.CivicType) end
+end
+for tech in GameInfo.Technologies() do
+    local ok, can = pcall(function() return te:CanResearch(tech.Index) end)
+    if not ok or can == nil then okT = 0 break end
+    if can then table.insert(rows, "CANTECH|" .. tech.TechnologyType) end
+end
+print("CANDO|" .. okC .. "|" .. okT)
+for _, r in ipairs(rows) do print(r) end
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+
+
+def parse_progressable(lines: list[str]) -> tuple[set[str] | None, set[str] | None]:
+    """Return (civic types, tech types) the game accepts now; None = unknown."""
+    flags = None
+    civics: set[str] = set()
+    techs: set[str] = set()
+    for line in lines:
+        if line.startswith("CANDO|"):
+            p = line.split("|")
+            if len(p) >= 3:
+                flags = (p[1] == "1", p[2] == "1")
+        elif line.startswith("CANCIVIC|"):
+            civics.add(line.split("|", 1)[1].strip())
+        elif line.startswith("CANTECH|"):
+            techs.add(line.split("|", 1)[1].strip())
+    if flags is None:
+        return None, None
+    return (civics if flags[0] else None), (techs if flags[1] else None)
+
+
+def filter_progressable(
+    status: TechCivicStatus, civics: set[str] | None, techs: set[str] | None
+) -> TechCivicStatus:
+    """Drop available civics/techs the game won't accept (None = no filter)."""
+    if civics is not None:
+        status.available_civics = [
+            c for c in status.available_civics if c.civic_type in civics
+        ]
+    if techs is not None:
+        status.available_techs = [
+            t for t in status.available_techs if t.tech_type in techs
+        ]
+    return status
+
+
 def _build_set_ingame(
     name: str,
     gi_table: str,
@@ -203,6 +285,7 @@ def _build_set_ingame(
     err_label = "TECH" if "Tech" in gi_table else "CIVIC"
     has_method = "HasTech" if "Tech" in gi_table else "HasCivic"
     player_method = "GetTechs" if "Tech" in gi_table else "GetCulture"
+    can_method = "CanResearch" if "Tech" in gi_table else "CanProgress"
     return f"""
 local id = Game.GetLocalPlayer()
 local idx = nil
@@ -213,6 +296,7 @@ if idx == nil then {_bail(f"ERR:{err_label}_NOT_FOUND|{name}")} end
 if Players[id]:{player_method}():{has_method}(idx) then
     {_bail(f"ERR:ALREADY_COMPLETED|{name} is already researched")}
 end
+{_can_guard(name, player_method, can_method, err_label)}
 local params = {{}}
 params[PlayerOperations.{param}] = idx
 UI.RequestPlayerOperation(id, PlayerOperations.{operation}, params)
@@ -293,6 +377,7 @@ if idx == nil then {_bail(f"ERR:{err_label}_NOT_FOUND|{name}")} end
 if Players[id]:{completed_method}():{has_method}(idx) then
     {_bail(f"ERR:ALREADY_COMPLETED|{name} is already researched")}
 end
+{_can_guard(name, player_method, "CanResearch" if "Tech" in gi_table else "CanProgress", err_label)}
 Players[id]:{player_method}():{setter}(idx){verify}
 print("{SENTINEL}")
 """

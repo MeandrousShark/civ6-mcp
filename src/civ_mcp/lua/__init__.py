@@ -29,14 +29,26 @@ from civ_mcp.lua.cities import (  # noqa: F401
     build_cities_query,
     build_city_attack,
     build_city_production_query,
+    build_citizen_audit_query,
     build_city_yield_focus_query,
+    build_lock_tile,
+    build_reactor_query,
+    build_tile_citizen_state,
     build_produce_item,
     build_purchase_item,
     build_resolve_city_capture,
     build_set_yield_focus,
     build_verify_production,
     parse_cities_response,
+    parse_citizen_audit,
     parse_city_production_response,
+    parse_focus_list,
+    parse_lock_requested,
+    parse_reactors,
+    reactor_at_risk,
+    reactor_risk_message,
+    parse_tile_citizen_state,
+    parse_yield_focus,
 )
 from civ_mcp.lua.congress import (  # noqa: F401
     build_congress_submit,
@@ -136,6 +148,10 @@ from civ_mcp.lua.map import (  # noqa: F401
     build_settle_advisor_query,
     build_static_map_dump,
     build_stockpile_query,
+    build_swap_tile,
+    build_swap_tile_targets,
+    build_tile_owner_query,
+    build_tile_swap_audit_query,
     build_strategic_map_query,
     build_verify_city_at,
     build_wonder_advisor_query,
@@ -148,6 +164,9 @@ from civ_mcp.lua.map import (  # noqa: F401
     parse_settle_advisor_response,
     parse_static_map_dump,
     parse_stockpile_response,
+    parse_swappable_tiles,
+    parse_tile_owner,
+    parse_tile_swap_audit,
     parse_strategic_map_response,
     parse_verify_city_at,
     parse_wonder_advisor_response,
@@ -155,6 +174,7 @@ from civ_mcp.lua.map import (  # noqa: F401
 
 # Re-export all models
 from civ_mcp.lua.models import (  # noqa: F401
+    UNWORKABLE_PRIORITIES,
     AgendaInfo,
     AgentExtras,
     AppointedGovernor,
@@ -213,6 +233,10 @@ from civ_mcp.lua.models import (  # noqa: F401
     ReligionStatus,
     ReligionSummary,
     ResourceStockpile,
+    CitizenAudit,
+    CitizenTile,
+    SwappableTile,
+    TileSwapAuditRow,
     RivalSnapshot,
     ScoreEntry,
     SettleCandidate,
@@ -280,10 +304,13 @@ from civ_mcp.lua.religion import (  # noqa: F401
 )
 from civ_mcp.lua.tech import (  # noqa: F401
     build_set_civic,
+    build_progressable_query,
     build_set_civic_gamecore,
     build_set_research,
     build_set_research_gamecore,
     build_tech_civics_query,
+    filter_progressable,
+    parse_progressable,
     parse_tech_civics_response,
 )
 from civ_mcp.lua.units import (  # noqa: F401
@@ -326,7 +353,13 @@ from civ_mcp.lua.units import (  # noqa: F401
     parse_units_response,
 )
 from civ_mcp.lua.victory import (  # noqa: F401
+    build_space_race_query,
     build_victory_progress_query,
     build_victory_proximity_query,
+    parse_space_flags,
+    space_flags_known,
+    space_threat_events,
+    parse_space_race,
     parse_victory_progress_response,
+    space_project_names,
 )

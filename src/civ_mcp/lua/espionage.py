@@ -26,7 +26,24 @@ _SPY_OP_HASHES: dict[str, int] = {
     "RECRUIT_PARTISANS": -713713573,
     "NEUTRALIZE_GOVERNOR": -1064658215,
     "FABRICATE_SCANDAL": -1766334630,
+    # Targets the Spaceport district tile, not the city center.
+    "DISRUPT_ROCKETRY": -1021949976,
 }
+
+# Ops whose target is a district tile of the city (op name -> district type).
+_DISTRICT_OPS: dict[str, str] = {
+    "DISRUPT_ROCKETRY": "DISTRICT_SPACEPORT",
+}
+
+# Lua: set spX, spY to the city's district tile of the given type (nil if none).
+_LUA_FIND_DISTRICT_TILE = (
+    "local spX, spY = nil, nil "
+    "local spIdx = GameInfo.Districts[{dist}] and GameInfo.Districts[{dist}].Index "
+    "if spIdx then "
+    "for _, d in {city}:GetDistricts():Members() do "
+    "if d:GetType() == spIdx then spX, spY = d:GetX(), d:GetY() break end "
+    "end end"
+)
 
 _RANK_NAMES = {1: "Recruit", 2: "Agent", 3: "Special Agent", 4: "Senior Agent"}
 
@@ -35,7 +52,20 @@ def build_get_spies_query() -> str:
     """InGame context: list all spy units with rank, position, city, and available ops."""
     # Build the op table literal for Lua (key=name, value=hash)
     op_entries = ", ".join(
-        f"{name}={hash_val}" for name, hash_val in _SPY_OP_HASHES.items()
+        f"{name}={hash_val}"
+        for name, hash_val in _SPY_OP_HASHES.items()
+        if name not in _DISTRICT_OPS
+    )
+    district_lua = "\n".join(
+        f"""                if pCity then
+                    {_LUA_FIND_DISTRICT_TILE.format(dist=f'"{dist}"', city="pCity")}
+                    if spX then
+                        local dparams = {{[UnitOperationTypes.PARAM_X0]=spX, [UnitOperationTypes.PARAM_Y0]=spY}}
+                        local okd, cand = pcall(function() return UnitManager.CanStartOperation(u, {_SPY_OP_HASHES[name]}, nil, dparams) end)
+                        if okd and cand then table.insert(availOps, "{name}") end
+                    end
+                end"""
+        for name, dist in _DISTRICT_OPS.items()
     )
     sentinel = SENTINEL
     return f"""
@@ -79,6 +109,7 @@ for i, u in Players[me]:GetUnits():Members() do
                         table.insert(availOps, opName)
                     end
                 end
+{district_lua}
                 opStr = table.concat(availOps, ",")
                 local ok_op, opIdx = pcall(function() return u:GetSpyOperation() end)
                 if ok_op and opIdx and opIdx >= 0 then
@@ -206,12 +237,25 @@ def build_spy_mission(
         f"{target_x} .. ',' .. {target_y} .. "
         '"). Spy must be in the target city first (use spy_action travel)."'
     )
+    district_lua: list[str] = []
+    dist = _DISTRICT_OPS.get(mission_type.upper())
+    if dist:
+        # Aim at the city's district tile; if (x,y) is not a city, use it as given.
+        district_lua = [
+            f"local tx, ty = {target_x}, {target_y}",
+            f"local tcity = CityManager.GetCityAt({target_x}, {target_y})",
+            "if tcity then",
+            _LUA_FIND_DISTRICT_TILE.format(dist=f'"{dist}"', city="tcity"),
+            "if spX then tx, ty = spX, spY end end",
+        ]
+    px, py = ("tx", "ty") if dist else (str(target_x), str(target_y))
     return " ".join(
         [
             _lua_get_unit(unit_index),
             "local entry = GameInfo.Units[unit:GetType()]",
             f'if not entry or entry.UnitType ~= "UNIT_SPY" then {_bail("ERR:NOT_A_SPY")} end',
-            f"local params = {{[UnitOperationTypes.PARAM_X0]={target_x}, [UnitOperationTypes.PARAM_Y0]={target_y}}}",
+            *district_lua,
+            f"local params = {{[UnitOperationTypes.PARAM_X0]={px}, [UnitOperationTypes.PARAM_Y0]={py}}}",
             f"local ok, can = pcall(function() return UnitManager.CanStartOperation(unit, {op_hash}, nil, params) end)",
             f"if not ok or not can then",
             f"  {_bail_lua(err_lua)}",

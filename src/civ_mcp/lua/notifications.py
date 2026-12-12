@@ -66,7 +66,18 @@ local reasons = {}
 local okBusy, busy = pcall(function() return UI.IsProcessingMessages() end)
 if okBusy and busy then table.insert(reasons, "the game is busy processing messages") end
 local okCan, can = pcall(function() return UI.CanEndTurn() end)
-if okCan and can == false then table.insert(reasons, "UI.CanEndTurn() is false (an end-turn blocker is pending)") end
+if okCan and can == false then
+    local bname = nil
+    pcall(function()
+        local bt = NotificationManager.GetFirstEndTurnBlocking(me)
+        if bt and bt ~= 0 then
+            for k, v in pairs(EndTurnBlockingTypes) do
+                if v == bt then bname = k break end
+            end
+        end
+    end)
+    table.insert(reasons, "UI.CanEndTurn() is false (blocked by " .. (bname or "an unknown end-turn blocker") .. ")")
+end
 for i = 0, 62 do
     local okA, alive = pcall(function() return i ~= me and Players[i] ~= nil and Players[i]:IsAlive() end)
     if okA and alive then

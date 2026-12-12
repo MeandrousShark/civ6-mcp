@@ -18,6 +18,7 @@ from civ_mcp.lua.models import (
     BuilderTask,
     CombatEstimate,
     PathingEstimate,
+    UNWORKABLE_PRIORITIES,
     ThreatInfo,
     UnitInfo,
 )
@@ -1890,6 +1891,10 @@ def build_builder_tasks_query() -> str:
     Outputs TASK| lines for tiles needing work and BUILDER| lines for builder units.
     Uses hardcoded resource mapping and terrain heuristics for improvement recommendations.
     Does NOT use CanStartOperation with remote tiles (corrupts engine state → crash).
+    National Park tiles are skipped. Tasks are labeled with the tile's owning
+    city (GetPlotPurchaseCity). Flooded tiles (needs a Flood Barrier,
+    improvements can't be built or repaired) get priority "flooded" and
+    submerged ones (lost to the sea) "submerged"; neither gets a builder match.
     """
     return """
 local me = Game.GetLocalPlayer()
@@ -1944,20 +1949,41 @@ local resImpMap = {
     RESOURCE_WHALES="IMPROVEMENT_FISHING_BOATS",
 }
 
+local function plotIsPark(plot)
+    local ok, v = pcall(function() return plot:IsNationalPark() end)
+    return ok and v == true
+end
+-- "submerged" (lost to the sea), "flooded" (needs a Flood Barrier) or nil
+local function plotBlockedState(plot)
+    local ok2, v2 = pcall(function() return TerrainManager.IsSubmerged(plot) end)
+    if ok2 and v2 == true then return "submerged" end
+    local ok, v = pcall(function() return TerrainManager.IsFlooded(plot) end)
+    if ok and v == true then return "flooded" end
+    return nil
+end
+local function clean(s) local r = tostring(s):gsub("|", "/") return r end
+
 -- Scan city territory for tasks
 local seen = {}
 local normalCount = 0
 local maxNormal = 20
 for _, city in pCities:Members() do
     local cx, cy = city:GetX(), city:GetY()
-    local cityName = Locale.Lookup(city:GetName())
+    local cityName = clean(Locale.Lookup(city:GetName()))
     for dy = -3, 3 do for dx = -3, 3 do
         local px, py = cx + dx, cy + dy
         local key = px .. "," .. py
         if not seen[key] then
             seen[key] = true
             local plot = Map.GetPlot(px, py)
-            if plot and plot:GetOwner() == me and not plot:IsWater() and not plot:IsMountain() then
+            local state = plot and plotBlockedState(plot) or nil
+            if plot and plot:GetOwner() == me and (not plot:IsWater() or state == "submerged") and not plot:IsMountain() and not plotIsPark(plot) then
+                local blocked = state ~= nil
+                local ownerName = cityName
+                local okC, oc = pcall(function() return Cities.GetPlotPurchaseCity(plot) end)
+                if okC and oc ~= nil and oc:GetOwner() == me then
+                    ownerName = clean(Locale.Lookup(oc:GetName()))
+                end
                 local distIdx = plot:GetDistrictType()
                 local impIdx = plot:GetImprovementType()
                 local resIdx = plot:GetResourceType()
@@ -1974,11 +2000,14 @@ for _, city in pCities:Members() do
                             local impName = impInfo and impInfo.ImprovementType or "UNKNOWN"
                             -- Find nearest builder
                             local nearId, nearDist = -1, 999
-                            for _, b in ipairs(builders) do
-                                local d = Map.GetPlotDistance(b.x, b.y, px, py)
-                                if d < nearDist then nearDist = d; nearId = b.id end
+                            if not blocked then
+                                for _, b in ipairs(builders) do
+                                    local d = Map.GetPlotDistance(b.x, b.y, px, py)
+                                    if d < nearDist then nearDist = d; nearId = b.id end
+                                end
                             end
-                            print("TASK|urgent|" .. px .. "," .. py .. "|REPAIR|" .. impName:gsub("IMPROVEMENT_", "") .. "|pillaged|" .. cityName .. "|" .. nearId .. "|" .. nearDist)
+                            local pri = state or "urgent"
+                            print("TASK|" .. pri .. "|" .. px .. "," .. py .. "|REPAIR|" .. impName:gsub("IMPROVEMENT_", "") .. "|pillaged|" .. ownerName .. "|" .. nearId .. "|" .. nearDist)
                         end
                     -- Check for unimproved resource tiles
                     elseif resIdx >= 0 and impIdx < 0 then
@@ -1991,6 +2020,7 @@ for _, city in pCities:Members() do
                             elseif resClass == "RESOURCECLASS_LUXURY" then priority = "high"
                             elseif resClass == "RESOURCECLASS_BONUS" then priority = "high"
                             end
+                            if blocked then priority = state end
                             -- Find valid improvement via resource lookup table
                             local validImp = resImpMap[resInfo.ResourceType] or "UNKNOWN"
                             -- Check tech prerequisite
@@ -2005,21 +2035,23 @@ for _, city in pCities:Members() do
                             end
                             -- Find nearest builder
                             local nearId, nearDist = -1, 999
-                            for _, b in ipairs(builders) do
-                                local d = Map.GetPlotDistance(b.x, b.y, px, py)
-                                if d < nearDist then nearDist = d; nearId = b.id end
+                            if not blocked then
+                                for _, b in ipairs(builders) do
+                                    local d = Map.GetPlotDistance(b.x, b.y, px, py)
+                                    if d < nearDist then nearDist = d; nearId = b.id end
+                                end
                             end
                             local classShort = "bonus"
                             if resClass == "RESOURCECLASS_STRATEGIC" then classShort = "strategic"
                             elseif resClass == "RESOURCECLASS_LUXURY" then classShort = "luxury"
                             end
-                            print("TASK|" .. priority .. "|" .. px .. "," .. py .. "|" .. validImp .. "|" .. resName .. "|" .. classShort .. "|" .. cityName .. "|" .. nearId .. "|" .. nearDist)
+                            print("TASK|" .. priority .. "|" .. px .. "," .. py .. "|" .. validImp .. "|" .. resName .. "|" .. classShort .. "|" .. ownerName .. "|" .. nearId .. "|" .. nearDist)
                         end
                     -- Check for empty tiles that could use standard improvements (capped)
                     -- Uses terrain heuristics instead of CanStartOperation (which corrupts
                     -- engine state when called with remote tile coordinates, causing
                     -- EXCEPTION_ACCESS_VIOLATION during end_turn)
-                    elseif impIdx < 0 and resIdx < 0 and normalCount < maxNormal then
+                    elseif impIdx < 0 and resIdx < 0 and normalCount < maxNormal and not blocked then
                         local featureIdx = plot:GetFeatureType()
                         local terrIdx = plot:GetTerrainType()
                         local terrInfo = terrIdx >= 0 and GameInfo.Terrains[terrIdx] or nil
@@ -2045,7 +2077,7 @@ for _, city in pCities:Members() do
                                 local d = Map.GetPlotDistance(b.x, b.y, px, py)
                                 if d < nearDist then nearDist = d; nearId = b.id end
                             end
-                            print("TASK|normal|" .. px .. "," .. py .. "|" .. bestImp .. "||none|" .. cityName .. "|" .. nearId .. "|" .. nearDist)
+                            print("TASK|normal|" .. px .. "," .. py .. "|" .. bestImp .. "||none|" .. ownerName .. "|" .. nearId .. "|" .. nearDist)
                             normalCount = normalCount + 1
                         end
                     end
@@ -2082,7 +2114,9 @@ def parse_builder_tasks(
                 imp = parts[3]
                 # Skip tasks where tech prerequisite isn't met
                 if imp.endswith("_LOCKED"):
-                    continue
+                    if parts[1] not in UNWORKABLE_PRIORITIES:
+                        continue
+                    imp = imp[: -len("_LOCKED")]
                 tasks.append(
                     BuilderTask(
                         priority=parts[1],

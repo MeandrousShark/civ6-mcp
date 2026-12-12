@@ -54,11 +54,15 @@ def _civ(pid, war=False, state="NEUTRAL", mil=100, met=True):
 class FakeConn:
     def __init__(self, lines):
         self.lines = lines
+        self.space: list[str] = []
         self.codes: list[str] = []
 
     async def execute_read(self, code, timeout=5.0):
         self.codes.append(code)
         return self.lines
+
+    async def execute_write(self, code, timeout=5.0):
+        return self.space
 
 
 class FakeGS:
@@ -235,6 +239,76 @@ def test_loyalty_risk():
     assert [w["kind"] for w in wires] == ["LOYALTY_RISK"]
     cur = _snap(cities=[_city(1, "Rome", 4, 4, loyalty_per_turn=-3.0, turns_to_loyalty_flip=20)])
     assert sn.build_report(cur, None, None)["tripwires"] == []
+
+
+def test_idle_research_and_civic_tripwires():
+    cur = _snap()
+    assert sn.build_report(cur, None, None)["tripwires"] == []
+    cur["overview"]["current_research"] = "None"
+    wires = sn.build_report(cur, None, None)["tripwires"]
+    assert [w["kind"] for w in wires] == ["NO_RESEARCH"]
+    cur["overview"]["current_civic"] = "NONE"
+    rep = sn.build_report(cur, None, None)
+    assert [w["kind"] for w in rep["tripwires"]] == ["NO_RESEARCH", "NO_CIVIC"]
+    lines = sn.render(rep).splitlines()
+    assert lines[1].startswith("!! NO_RESEARCH") and lines[2].startswith("!! NO_CIVIC")
+
+
+def test_missing_overview_research_is_not_a_tripwire():
+    cur = _snap()
+    cur["overview"] = {}
+    assert sn.build_report(cur, None, None)["tripwires"] == []
+
+
+def _era(cur, score, dark, left):
+    cur["overview"].update(era_score=score, era_dark_threshold=dark, era_turns_left=left)
+    return sn.build_report(cur, None, None)
+
+
+def test_era_dark_risk_tripwire():
+    rep = _era(_snap(), 161, 166, 8)
+    wires = [w for w in rep["tripwires"] if w["kind"] == "ERA_DARK_RISK"]
+    assert [w["msg"] for w in wires] == [
+        "161 era score, 5 short of 166 (avoid Dark Age), era ends in 8 turns"
+    ]
+    text = sn.render(rep)
+    assert text.splitlines()[1].startswith("!! ERA_DARK_RISK")
+    assert "ends in 8 turns" in text
+    assert rep["overview"]["era_turns_left"] == 8
+
+
+def test_era_dark_risk_not_raised_when_safe_far_or_unknown():
+    for score, dark, left in (
+        (166, 166, 8),  # at the threshold
+        (170, 166, 3),  # above it
+        (161, 166, 11),  # era ends in more than 10 turns
+        (161, 166, 10),  # boundary is inclusive: handled below
+        (161, 166, 0),  # countdown not started / unknown
+        (0, 0, 5),  # ruleset without era scores
+    ):
+        kinds = [w["kind"] for w in _era(_snap(), score, dark, left)["tripwires"]]
+        assert ("ERA_DARK_RISK" in kinds) == (left == 10 and score == 161), (score, dark, left)
+    assert "ends in" not in sn.render(_era(_snap(), 161, 166, 0))
+
+
+def test_era_dark_risk_last_turn_message():
+    msg = [w for w in _era(_snap(), 160, 166, 1)["tripwires"] if w["kind"] == "ERA_DARK_RISK"][0]["msg"]
+    assert msg.endswith("era ends in 1 turn")
+
+
+def test_capture_reads_space_race_and_survives_failure():
+    gs = FakeGS([_unit(65536, 5, 5)], [_city(1, "Rome", 4, 4)], [], [], [])
+    gs.conn.space = ["SPACEDONE|1|Japan|1,1,0,0|0|50", "---END---"]
+    snap = asyncio.run(sn.capture(gs))
+    assert snap["space"][0]["name"] == "Japan" and snap["space"][0]["count"] == 2
+    json.dumps(snap)
+
+    async def boom(code, timeout=5.0):
+        raise RuntimeError("lua down")
+
+    gs.conn.execute_write = boom
+    snap = asyncio.run(sn.capture(gs))
+    assert snap["space"] == [] and any(e.startswith("space:") for e in snap["errors"])
 
 
 def test_store_roundtrip(tmp_path):

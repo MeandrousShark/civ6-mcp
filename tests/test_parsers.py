@@ -106,6 +106,17 @@ class TestParseOverview:
         assert result.era_score == 15
         assert result.era_dark_threshold == 12
         assert result.era_golden_threshold == 24
+        assert result.era_turns_left == 0  # old 5-field ERA line
+
+    def test_era_countdown_and_narration(self):
+        from civ_mcp.narrate import narrate_overview
+
+        lines = [self.MAIN_LINE, "ERA|Atomic Era|161|166|180|8"]
+        result = parse_overview_response(lines)
+        assert result.era_turns_left == 8
+        assert "Era: Atomic Era (ends in 8 turns) | Score: 161" in narrate_overview(result)
+        lines = [self.MAIN_LINE, "ERA|Atomic Era|161|166|180|0"]
+        assert "ends in" not in narrate_overview(parse_overview_response(lines))
 
     def test_exploration(self):
         lines = [self.MAIN_LINE, "EXPLORE|200|1000"]

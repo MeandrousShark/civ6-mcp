@@ -107,6 +107,7 @@ Game.GetEras = function()
         GetPlayerCurrentScore = function() return 12 end,
         GetPlayerDarkAgeThreshold = function() return 10 end,
         GetPlayerGoldenAgeThreshold = function() return 20 end,
+        GetNextEraCountdown = function() return 7 end,
     }
 end
 """
@@ -171,8 +172,40 @@ def test_overview_query_across_rulesets(
     assert result.era_score == (12 if has_eras else 0)
     assert result.era_dark_threshold == (10 if has_eras else 0)
     assert result.era_golden_threshold == (20 if has_eras else 0)
+    assert result.era_turns_left == (8 if has_eras else 0)  # countdown + 1, as the UI
     # These records follow ERA; an optional API must not truncate output.
     assert result.max_turns == 500
     assert result.difficulty == "Prince"
     assert result.unit_breakdown == {"Warrior": 1}
     assert result.game_speed == "GAMESPEED_STANDARD"
+
+
+@pytest.mark.parametrize(
+    "countdown,expected",
+    [
+        ("function() return 7 end", 8),
+        ("function() return 0 end", 1),  # last turn
+        ("function() return -1 end", 0),  # countdown not started
+        ("function() error('no such method') end", 0),
+        (None, 0),  # ruleset without GetNextEraCountdown
+    ],
+)
+def test_era_turns_left(countdown, expected):
+    lua = lua51.LuaRuntime()
+    lines = []
+    lua.globals().print = lambda value: lines.append(str(value))
+    lua.execute(GAME_STUB)
+    lua.execute(ERA_STUB)
+    if countdown is None:
+        lua.execute("local e = Game.GetEras(); Game.GetEras = function() "
+                    "return {GetCurrentEra = function() return 0 end, "
+                    "GetPlayerCurrentScore = function() return 12 end, "
+                    "GetPlayerDarkAgeThreshold = function() return 10 end, "
+                    "GetPlayerGoldenAgeThreshold = function() return 20 end} end")
+    else:
+        lua.execute(
+            "local e = Game.GetEras(); e.GetNextEraCountdown = " + countdown
+            + "; Game.GetEras = function() return e end"
+        )
+    lua.execute(build_overview_query())
+    assert parse_overview_response(lines[:-1]).era_turns_left == expected

@@ -338,3 +338,15 @@ def test_builder_pick_uses_wrap(tmp_path):
     orders.apply_standing_orders(civ, _plan(tmp_path), report=rep)
     ua = [c[1] for c in civ.calls if c[0] == "unit_action"]
     assert ua[0]["unit_id"] == 11
+
+
+def test_flooded_tasks_are_never_dispatched(tmp_path):
+    civ = FakeCiv(
+        tasks=[_t(5, 5, pri="flooded", nb=10), _t(6, 6, imp="REPAIR", pri="flooded"),
+               _t(7, 7, pri="submerged")],
+        builders=[_b(10, 5, 5)],
+        lua_lines=["HOTZONE_OK"],
+    )
+    lines = orders.apply_standing_orders(civ, _plan(tmp_path), report=_report())
+    assert not [c for c in civ.calls if c[0] == "unit_action"]
+    assert not any("builder" in ln for ln in lines)

@@ -142,3 +142,30 @@ def test_not_dropped(no_sleep, samples):
 def test_parse_turn_activity():
     assert lq.parse_turn_activity(["x", "TURNSTATE|true|0|133"]) == (True, 0, 133)
     assert lq.parse_turn_activity(["TURNSTATE|true|x|1"]) is None
+
+
+BLOCKER_FAKE = r"""
+EndTurnBlockingTypes = {ENDTURN_BLOCKING_CIVIC = 11, ENDTURN_BLOCKING_RESEARCH = 12}
+NotificationManager = {GetFirstEndTurnBlocking = function(me) return CFG_BT end}
+"""
+
+
+def _blocked_line(bt):
+    lupa = pytest.importorskip("lupa.lua51")
+    lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+    lines: list[str] = []
+    lua.globals().print = lambda *v: lines.append("\t".join(str(x) for x in v))
+    lua.execute(f"CFG_BUSY = false CFG_CAN = false CFG_SESSIONS = {{}} CFG_DAV = false CFG_DEAL = false CFG_BT = {bt}")
+    lua.execute(FAKE_UI)
+    lua.execute(BLOCKER_FAKE)
+    lua.execute(lq.build_end_turn_preflight())
+    return lines[0]
+
+
+def test_preflight_names_the_blocking_type():
+    assert "blocked by ENDTURN_BLOCKING_CIVIC" in _blocked_line(11)
+
+
+def test_preflight_unknown_blocking_type_still_reports():
+    assert "unknown end-turn blocker" in _blocked_line(0)
+    assert "unknown end-turn blocker" in _blocked_line(99)

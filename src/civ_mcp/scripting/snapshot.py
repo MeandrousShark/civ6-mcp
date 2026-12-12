@@ -18,8 +18,14 @@ from pathlib import Path
 from typing import Any
 
 from civ_mcp.lua._helpers import SENTINEL
+from civ_mcp.lua.cities import build_reactor_query, parse_reactors, reactor_at_risk, reactor_risk_message
+from civ_mcp.lua.victory import SPACE_PROJECT_LABELS
+from civ_mcp.space_race import fetch_space_race
 
 log = logging.getLogger(__name__)
+
+# Warn about a Dark Age when the era ends within this many turns.
+ERA_DARK_WARN_TURNS = 10
 
 # A hostile unit this close (hex distance) to one of our cities is a tripwire.
 ENEMY_NEAR_CITY_DIST = 4
@@ -207,6 +213,18 @@ async def capture(gs: Any) -> dict:
     except Exception as e:
         errors.append(f"distances: {e}")
 
+    space: list[dict] = []
+    try:
+        space = await fetch_space_race(gs.conn)
+    except Exception as e:
+        errors.append(f"space: {e}")
+
+    reactors: list[dict] = []
+    try:
+        reactors = parse_reactors(await gs.conn.execute_write(build_reactor_query()))
+    except Exception as e:
+        errors.append(f"reactors: {e}")
+
     ov_d = _jsonable(ov)
     ov_d.pop("rankings", None)
     unit_rows = []
@@ -228,6 +246,8 @@ async def capture(gs: Any) -> dict:
         "notifications": notes,
         "distances": distances,
         "map": map_info,
+        "space": space,
+        "reactors": reactors,
         "errors": errors,
     }
 
@@ -322,6 +342,7 @@ def _compact_overview(ov: dict) -> dict:
         "era_score": ov.get("era_score"),
         "era_dark": ov.get("era_dark_threshold"),
         "era_golden": ov.get("era_golden_threshold"),
+        "era_turns_left": ov.get("era_turns_left"),
         "score": ov.get("score"),
         "num_cities": ov.get("num_cities"),
         "num_units": ov.get("num_units"),
@@ -486,6 +507,27 @@ def _diff(cur: dict, prev: dict) -> list[dict]:
                 }
             )
 
+    prev_space = {r["player_id"]: r for r in prev.get("space") or []}
+    me = (cur.get("overview") or {}).get("player_id")
+    for r in cur.get("space") or []:
+        old = prev_space.get(r["player_id"])
+        if old is None or r["player_id"] == me:
+            continue
+        new = [
+            SPACE_PROJECT_LABELS[i]
+            for i, d in enumerate(r["done"])
+            if d and not old["done"][i]
+        ]
+        if new:
+            out.append(
+                {
+                    "kind": "SPACE_RACE",
+                    "msg": f"{r['name']} completed {', '.join(new)} "
+                    f"({r['count']}/4 space projects)",
+                    "player_id": r["player_id"],
+                }
+            )
+
     prev_keys = {t.get("key") for t in prev.get("threats") or []}
     for t in cur.get("threats") or []:
         if t.get("key") not in prev_keys:
@@ -543,8 +585,32 @@ def _tripwires(cur: dict, diff: list[dict], civs: dict[Any, dict]) -> list[dict]
             }
         )
 
+    # A rival at Mars or with the Exoplanet launched stays flagged every turn.
+    flagged = {d.get("player_id") for d in diff if d["kind"] == "SPACE_RACE"}
+    me = (cur.get("overview") or {}).get("player_id")
+    for r in cur.get("space") or []:
+        if r["player_id"] == me or r["player_id"] in flagged:
+            continue
+        done = r["done"]
+        if r["count"] >= 3 or done[3]:
+            have = ", ".join(l for l, d in zip(SPACE_PROJECT_LABELS, done) if d)
+            wires.append(
+                {
+                    "kind": "SPACE_RACE",
+                    "msg": f"{r['name']} has {r['count']}/4 space projects ({have})"
+                    + (
+                        f", Exoplanet ship {r['lightyears']}/{r['needed']} light years"
+                        if done[3]
+                        else ""
+                    ),
+                    "x": None,
+                    "y": None,
+                    "player_id": r["player_id"],
+                }
+            )
+
     for d in diff:
-        if d["kind"] in ("NEW_WAR", "CITY_LOST"):
+        if d["kind"] in ("NEW_WAR", "CITY_LOST", "SPACE_RACE"):
             w = dict(d)
             w.setdefault("x", None)
             w.setdefault("y", None)
@@ -578,6 +644,56 @@ def _tripwires(cur: dict, diff: list[dict], civs: dict[Any, dict]) -> list[dict]
                     "x": c["x"],
                     "y": c["y"],
                     "city_id": c["city_id"],
+                }
+            )
+
+    # The overview reports "None" when nothing is being researched/progressed.
+    ov = cur.get("overview") or {}
+    score, dark = ov.get("era_score"), ov.get("era_dark_threshold")
+    left = ov.get("era_turns_left")
+    if (
+        isinstance(score, (int, float))
+        and isinstance(dark, (int, float))
+        and isinstance(left, int)
+        and dark > 0
+        and score < dark
+        and 0 < left <= ERA_DARK_WARN_TURNS
+    ):
+        wires.append(
+            {
+                "kind": "ERA_DARK_RISK",
+                "msg": f"{score} era score, {dark - score} short of {dark} "
+                f"(avoid Dark Age), era ends in {left} turn{'s' if left != 1 else ''}",
+                "x": None,
+                "y": None,
+            }
+        )
+    for key, kind, what in (
+        ("current_research", "NO_RESEARCH", "tech"),
+        ("current_civic", "NO_CIVIC", "civic"),
+    ):
+        v = ov.get(key)
+        if isinstance(v, str) and v.strip().upper() in ("", "NONE"):
+            wires.append(
+                {"kind": kind, "msg": f"no {what} is being researched", "x": None, "y": None}
+            )
+
+    # Nuclear plants age toward accidents; recommissioning resets the age.
+    recommissioning = {
+        c.get("city_id") % 65536
+        for c in cur.get("cities") or []
+        if "RECOMMISSION" in str(c.get("currently_building") or "").upper()
+        and isinstance(c.get("city_id"), int)
+    }
+    for r in cur.get("reactors") or []:
+        if reactor_at_risk(r["age"], r["threshold"]) and r["city_id"] not in recommissioning:
+            wires.append(
+                {
+                    "kind": "REACTOR_RISK",
+                    "msg": reactor_risk_message(r["name"], r["age"], r["threshold"]),
+                    "x": None,
+                    "y": None,
+                    "city_id": r["city_id"],
                 }
             )
 
@@ -687,6 +803,7 @@ def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None)
         "diff_since_turn": prev.get("turn") if have_prev and prev is not None else None,
         "end_turn_events": events,
         "map": cur.get("map") or parse_map([]),
+        "reactors": cur.get("reactors") or [],
         "tripwires": _tripwires(cur, diff, civs),
         "hot_zones": _hot_zones(cur, civs),
         "notifications": cur.get("notifications") or [],
@@ -724,7 +841,19 @@ def render(report: dict) -> str:
         f"Research {ov.get('research')} | Civic {ov.get('civic')} | "
         f"{ov.get('era')} {ov.get('era_score')} "
         f"(dark<{ov.get('era_dark')}, golden>={ov.get('era_golden')})"
+        + (
+            f" | ends in {ov['era_turns_left']} turns"
+            if (ov.get("era_turns_left") or 0) > 0
+            else ""
+        )
     )
+
+    reactors = report.get("reactors") or []
+    if reactors:
+        L.append(
+            "Reactors: "
+            + ", ".join(f"{r['name']} age {r['age']}" for r in reactors)
+        )
 
     diff = report.get("ai_turn_diff") or []
     if diff:

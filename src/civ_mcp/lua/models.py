@@ -183,6 +183,7 @@ class GameOverview:
     era_score: int = 0
     era_dark_threshold: int = 0
     era_golden_threshold: int = 0
+    era_turns_left: int = 0  # turns until the era ends as the UI shows it; 0 = unknown
     max_turns: int = 0  # 0 = unlimited / not set
     difficulty: str = ""  # e.g. "King", "Emperor"
     # Gold breakdown
@@ -657,8 +658,8 @@ class VictoryPlayerProgress:
     player_id: int
     name: str  # "Unmet" if not met
     score: int
-    science_vp: int  # space race VP (0-50)
-    science_vp_needed: int
+    science_vp: float  # Exoplanet ship light years travelled (may be fractional)
+    science_vp_needed: float
     diplomatic_vp: int  # need 20 to win
     tourism: int
     military_strength: int
@@ -676,7 +677,10 @@ class VictoryPlayerProgress:
     gold_yield: float = 0.0
     # Space race
     spaceports: int = 0
-    space_progress: str = ""  # e.g. "3/20"
+    space_progress: str = ""  # light years travelled, e.g. "0/50"
+    # Satellite, Moon, Mars, Exoplanet: True done, False not, None unknown.
+    # science_vp / science_vp_needed are the Exoplanet ship's light years.
+    space_done: list[bool | None] | None = None
 
 
 @dataclass
@@ -1035,6 +1039,66 @@ class PurchasableTile:
 
 
 @dataclass
+class CitizenTile:
+    x: int
+    y: int
+    food: int
+    production: int
+    gold: int
+    science: int
+    culture: int
+    faith: int
+    value: float  # (food-2) + prod + 0.5*gold + science + 0.75*culture + 0.5*faith
+    locked: bool
+
+
+@dataclass
+class CitizenAudit:
+    city_id: int
+    name: str
+    population: int
+    food_surplus: float
+    favored: list[str]  # e.g. ["FOOD", "PRODUCTION"]
+    disfavored: list[str]
+    worked_count: int
+    free_count: int
+    worst_worked: list[CitizenTile] = field(default_factory=list)
+    best_free: list[CitizenTile] = field(default_factory=list)
+    locked_tiles: list[CitizenTile] = field(default_factory=list)
+
+
+@dataclass
+class SwappableTile:
+    """A tile a city can take over from another of our cities (SWAP_TILE_OWNER)."""
+
+    x: int
+    y: int
+    owner_city: str  # city that owns the tile now ("" if none)
+    owner_distance: int  # distance from the owner city, -1 if no owner
+
+
+@dataclass
+class TileSwapAuditRow:
+    """One tile we own that is out of its owner's work range but near another city."""
+
+    x: int
+    y: int
+    owner_city: str
+    owner_distance: int
+    candidate_city: str
+    candidate_city_id: int
+    candidate_distance: int
+    swappable: bool | None  # None: the target query failed, unknown
+    food: int
+    production: int
+    gold: int
+    resource: str
+    improvement: str
+    is_water: bool
+    is_flooded: bool
+
+
+@dataclass
 class StaticMapTile:
     """Per-tile static terrain data from full map dump."""
 
@@ -1272,7 +1336,7 @@ class ReligionStatus:
 
 @dataclass
 class BuilderTask:
-    priority: str  # "urgent", "high", "normal"
+    priority: str  # "urgent", "high", "normal", "flooded", "submerged"
     x: int
     y: int
     improvement: str  # e.g. "IMPROVEMENT_MINE"
@@ -1281,6 +1345,10 @@ class BuilderTask:
     city_name: str
     nearest_builder_id: int = -1
     distance: int = 999
+
+
+# Tiles builders can't act on: flooded (needs a Flood Barrier) or lost to the sea.
+UNWORKABLE_PRIORITIES = ("flooded", "submerged")
 
 
 @dataclass

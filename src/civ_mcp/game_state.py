@@ -194,9 +194,33 @@ class GameState:
         )
         return lq.parse_pathing_estimate(lines)
 
+    async def get_space_race(self) -> list[dict]:
+        from civ_mcp.space_race import fetch_space_race
+
+        return await fetch_space_race(self.conn)
+
     async def get_victory_progress(self) -> lq.VictoryProgress:
         lines = await self.conn.execute_write(lq.build_victory_progress_query())
-        return lq.parse_victory_progress_response(lines)
+        vp = lq.parse_victory_progress_response(lines)
+        # Project flags come from a state that has GetNumProjectsAdvanced.
+        try:
+            rows = {r["player_id"]: r for r in await self.get_space_race()}
+        except Exception:
+            log.warning("Space race read failed", exc_info=True)
+            rows = {}
+        if lq.space_flags_known(list(rows.values())):
+            for p in vp.players:
+                r = rows.get(p.player_id)
+                if r is not None:
+                    p.space_done = r["done"]
+            me = next((r for r in rows.values() if r.get("me")), None)
+            if me is not None:
+                flag_of = {"SATELLITE": 0, "MOON": 1, "MARS": 2, "EXOPLANET": 3}
+                for sp in vp.space_projects:
+                    for key, i in flag_of.items():
+                        if key in sp.project_type and me["done"][i] is True:
+                            sp.status = "completed"
+        return vp
 
     async def get_cities(self) -> tuple[list[lq.CityInfo], list[str]]:
         lines = await self.conn.execute_write(lq.build_cities_query())
@@ -221,7 +245,17 @@ class GameState:
 
     async def get_tech_civics(self) -> lq.TechCivicStatus:
         lines = await self.conn.execute_read(lq.build_tech_civics_query())
-        return lq.parse_tech_civics_response(lines)
+        status = lq.parse_tech_civics_response(lines)
+        # The UI's CanProgress/CanResearch (InGame) is the real gate; GameCore
+        # lists Future-era civics the game refuses.
+        try:
+            civics, techs = lq.parse_progressable(
+                await self.conn.execute_write(lq.build_progressable_query())
+            )
+        except Exception:
+            log.warning("Progressable check failed; listing unfiltered", exc_info=True)
+            return status
+        return lq.filter_progressable(status, civics, techs)
 
     async def get_empire_resources(
         self,
@@ -761,6 +795,8 @@ class GameState:
         lua = lq.build_set_research(tech_name)
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
+        if result.startswith("Error"):
+            return result
         if "RESEARCHING" in result:
             # Verify InGame actually accepted it by comparing tech INDEX.
             # RequestPlayerOperation is fire-and-forget — it can silently no-op
@@ -788,6 +824,8 @@ class GameState:
         lua = lq.build_set_civic(civic_name)
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
+        if result.startswith("Error"):
+            return result
         if "PROGRESSING" in result:
             # Verify InGame actually accepted it by comparing civic INDEX.
             verify = await self.conn.execute_read(
@@ -1356,6 +1394,45 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
+    async def get_swappable_tiles(self, city_id: int) -> list[lq.SwappableTile]:
+        lines = await self.conn.execute_write(lq.build_swap_tile_targets(city_id))
+        for line in lines:
+            if line.startswith("ERR:"):
+                raise ValueError(line[4:])
+        return lq.parse_swappable_tiles(lines)
+
+    async def swap_tile(self, city_id: int, x: int, y: int) -> str:
+        """Move one of our tiles to this city and verify the owner changed.
+
+        The command is queued, so the owner is read back in later calls.
+        """
+        lines = await self.conn.execute_write(lq.build_swap_tile(city_id, x, y))
+        result = _action_result(lines)
+        if result.startswith("Error"):
+            return result
+        parts = result.split("|")
+        if parts[0] != "SWAP_REQUESTED" or len(parts) < 3:
+            return f"Error: SWAP_UNKNOWN|Unexpected response: {result}"
+        before, target = parts[1], "|".join(parts[2:])
+        want = city_id % 65536
+        owner = None
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            owner = lq.parse_tile_owner(
+                await self.conn.execute_write(lq.build_tile_owner_query(x, y))
+            )
+            if owner is not None and owner[0] == want:
+                return f"SWAPPED|({x},{y})|{before}->{owner[1] or target}"
+        now = owner[1] if owner is not None else "unknown"
+        return (
+            f"Error: SWAP_NOT_APPLIED|({x},{y}) is still owned by {now} "
+            f"(requested {before}->{target})"
+        )
+
+    async def get_tile_swap_audit(self) -> list[lq.TileSwapAuditRow]:
+        lines = await self.conn.execute_write(lq.build_tile_swap_audit_query())
+        return lq.parse_tile_swap_audit(lines)
+
     # ------------------------------------------------------------------
     # Government change (InGame context)
     # ------------------------------------------------------------------
@@ -1519,9 +1596,81 @@ class GameState:
     # ------------------------------------------------------------------
 
     async def set_city_focus(self, city_id: int, focus: str) -> str:
-        lua = lq.build_set_yield_focus(city_id, focus)
-        lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        """Set favored yields (comma list or "default") and verify by readback.
+
+        The commands are queued, so the state is read back in later calls. An
+        empty, error or partial readback is never treated as success.
+        """
+        wanted = set(lq.parse_focus_list(focus))
+        lines = await self.conn.execute_write(lq.build_set_yield_focus(city_id, focus))
+        result = _action_result(lines)
+        if result.startswith("Error"):
+            return result
+        if not result.startswith(("FOCUS_SET|", "FOCUS_CLEARED|")):
+            return f"Error: FOCUS_UNKNOWN|Unexpected response: {result}"
+        state = None
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            state = lq.parse_yield_focus(
+                await self.conn.execute_write(lq.build_city_yield_focus_query(city_id))
+            )
+            if state is not None and state[0] == wanted and (wanted or not state[1]):
+                return result
+        if state is None:
+            return "Error: FOCUS_NOT_VERIFIED|Could not read the city's focus after the request"
+        shown = ",".join(sorted(state[0])) or "none"
+        return (
+            f"Error: FOCUS_NOT_APPLIED|favored is now {shown} "
+            f"(wanted {','.join(sorted(wanted)) or 'none'}); try again"
+        )
+
+    async def lock_tile(self, city_id: int, x: int, y: int, lock: bool = True) -> str:
+        """Lock or unlock a tile (idempotent) and verify the desired state.
+
+        The Lua reads the state first and only sends the MANAGE toggle when a
+        change is needed, so a replayed chunk after a reconnect re-checks the
+        state instead of toggling blindly.
+        """
+        lines = await self.conn.execute_write(lq.build_lock_tile(city_id, x, y, lock))
+        result = _action_result(lines)
+        if result.startswith("Error"):
+            return result
+        before = lq.parse_lock_requested(result)
+        if before is None:
+            return f"Error: LOCK_UNKNOWN|Unexpected response: {result}"
+        requested, n0, l0, food0 = before
+        if not requested:
+            return (
+                f"NOOP|({x},{y})|already {'locked' if lock else 'unlocked'}"
+                f"|food:{food0:+.1f}"
+            )
+        state = None
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            state = lq.parse_tile_citizen_state(
+                await self.conn.execute_write(lq.build_tile_citizen_state(city_id, x, y))
+            )
+            if state is None:
+                continue
+            n1, l1, food1 = state
+            if (n1 > 0 and l1 > 0) if lock else l1 == 0:
+                return (
+                    f"{'LOCKED' if lock else 'UNLOCKED'}|({x},{y})|worked:{str(n1 > 0).lower()} "
+                    f"locked:{str(l1 > 0).lower()}|food:{food0:+.1f}->{food1:+.1f}"
+                )
+        if state is None:
+            return (
+                f"Error: LOCK_NOT_VERIFIED|({x},{y}) is no longer in the city's "
+                "manageable tile list after the request"
+            )
+        return (
+            f"Error: LOCK_NOT_APPLIED|({x},{y}) citizens:{state[0]} locked:{state[1]} "
+            f"(wanted {'locked' if lock else 'unlocked'}; before {n0}/{l0})"
+        )
+
+    async def get_citizen_audit(self, city_id: int | None = None) -> list[lq.CitizenAudit]:
+        lines = await self.conn.execute_write(lq.build_citizen_audit_query(city_id))
+        return lq.parse_citizen_audit(lines)
 
     # ------------------------------------------------------------------
     # Notifications

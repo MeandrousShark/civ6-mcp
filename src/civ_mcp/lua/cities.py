@@ -12,8 +12,9 @@ from civ_mcp.lua._helpers import (
     _bail_lua,
     _lua_get_city,
     lua_ident,
+    lua_str,
 )
-from civ_mcp.lua.models import CityInfo, ProductionOption
+from civ_mcp.lua.models import CitizenAudit, CitizenTile, CityInfo, ProductionOption
 
 
 def build_cities_query() -> str:
@@ -627,84 +628,422 @@ print("{SENTINEL}")
 
 
 def build_city_yield_focus_query(city_id: int) -> str:
-    """Get current yield focus settings for a city (InGame context)."""
+    """Get current yield focus settings for a city (InGame context).
+
+    Prints one FOCUS|YIELD_X|status line per yield of the active ruleset, then
+    FOCUSEND|count so a partial reply can be told from a complete one.
+    """
     return f"""
 {_lua_get_city(city_id)}
 local citz = pCity:GetCitizens()
-local yields = {{"YIELD_FOOD", "YIELD_PRODUCTION", "YIELD_GOLD", "YIELD_SCIENCE", "YIELD_CULTURE", "YIELD_FAITH"}}
-for _, yName in ipairs(yields) do
-    local yRow = GameInfo.Yields[yName]
-    if yRow then
-        local favored = citz:IsFavoredYield(yRow.Index)
-        local disfavored = citz:IsDisfavoredYield(yRow.Index)
-        local status = "neutral"
-        if favored then status = "favored" elseif disfavored then status = "disfavored" end
-        print("FOCUS|" .. yName .. "|" .. status)
-    end
+local count = 0
+for yRow in GameInfo.Yields() do
+    local favored = citz:IsFavoredYield(yRow.Index)
+    local disfavored = citz:IsDisfavoredYield(yRow.Index)
+    local status = "neutral"
+    if favored then status = "favored" elseif disfavored then status = "disfavored" end
+    print("FOCUS|" .. yRow.YieldType .. "|" .. status)
+    count = count + 1
 end
+print("FOCUSEND|" .. count)
 print("{SENTINEL}")
 """
+
+
+def parse_focus_list(focus: str) -> list[str]:
+    """Turn "food, production" or "YIELD_FOOD" into ["FOOD", "PRODUCTION"].
+
+    "default" (alone) gives []. Names are not checked against a fixed list:
+    the Lua resolves each one in the active ruleset's GameInfo.Yields. Raises
+    ValueError on an empty or non-identifier name.
+    """
+    names: list[str] = []
+    parts = focus.split(",")
+    for raw in parts:
+        n = raw.strip().upper()
+        if n.startswith("YIELD_"):
+            n = n[len("YIELD_") :]
+        if not n:
+            continue
+        if n == "DEFAULT":
+            if len(parts) > 1:
+                raise ValueError("'default' can't be combined with other focuses")
+            return []
+        lua_ident(n, "focus")
+        if n not in names:
+            names.append(n)
+    if not names:
+        raise ValueError("Empty focus. Use food, production, ... or default")
+    return names
 
 
 def build_set_yield_focus(city_id: int, yield_type: str) -> str:
-    """Set or clear a yield focus for a city (InGame context).
+    """Set the favored yields for a city (InGame context).
 
-    Uses CityManager.RequestCommand with CityCommandTypes.SET_FOCUS.
-    yield_type="DEFAULT" clears all focus. Otherwise sets the given yield as favored.
-    PARAM_FLAGS: 1 = toggle favored, 0 = toggle disfavored.
+    ``yield_type`` is one yield or a comma list ("food,production"). Listed
+    yields become favored (a disfavored one is cleared first); favored yields
+    not listed are cleared; disfavored yields not listed are left alone.
+    "default" clears every favored and disfavored yield.
+
+    Yields come from the active ruleset's GameInfo.Yields. SET_FOCUS:
+    PARAM_FLAGS 0 = favor, 1 = ignore (disfavor); PARAM_DATA0 1 sets it, 0
+    clears it. Commands are queued, so callers read the state back. Raises
+    ValueError for a malformed name; an unknown yield bails in Lua.
     """
-    if yield_type.upper() == "DEFAULT":
-        # Clear all focus by toggling off any currently favored/disfavored yields
-        return f"""
-{_lua_get_city(city_id)}
-local citz = pCity:GetCitizens()
-local cleared = false
-for yRow in GameInfo.Yields() do
-    if citz:IsFavoredYield(yRow.Index) then
-        local tp = {{}}
-        tp[CityCommandTypes.PARAM_YIELD_TYPE] = yRow.Index
-        tp[CityCommandTypes.PARAM_FLAGS] = 1
-        CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tp)
-        cleared = true
-    end
-    if citz:IsDisfavoredYield(yRow.Index) then
-        local tp = {{}}
-        tp[CityCommandTypes.PARAM_YIELD_TYPE] = yRow.Index
-        tp[CityCommandTypes.PARAM_FLAGS] = 0
-        CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tp)
-        cleared = true
-    end
-end
-if cleared then print("OK:FOCUS_CLEARED|All yield focus cleared")
-else print("OK:FOCUS_CLEARED|No focus was set") end
-print("{SENTINEL}")
-"""
-    yield_name = yield_type.upper()
-    if not yield_name.startswith("YIELD_"):
-        yield_name = f"YIELD_{yield_name}"
-    lua_ident(yield_name, "focus")
+    wanted = parse_focus_list(yield_type)
+    clear_all = "true" if not wanted else "false"
+    want_lua = ", ".join(f"[{lua_str(n)}] = true" for n in wanted)
+    label = ",".join(f"YIELD_{n}" for n in wanted) if wanted else "DEFAULT"
     return f"""
 {_lua_get_city(city_id)}
-local yRow = GameInfo.Yields["{yield_name}"]
-if yRow == nil then {_bail(f"ERR:YIELD_NOT_FOUND|{yield_name}")} end
 local citz = pCity:GetCitizens()
--- Clear existing favored focus first
-for yr in GameInfo.Yields() do
-    if citz:IsFavoredYield(yr.Index) then
-        local tp = {{}}
-        tp[CityCommandTypes.PARAM_YIELD_TYPE] = yr.Index
-        tp[CityCommandTypes.PARAM_FLAGS] = 1
-        CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tp)
+local want = {{{want_lua}}}
+local clearAll = {clear_all}
+for n, _ in pairs(want) do
+    if GameInfo.Yields["YIELD_" .. n] == nil then {_bail_lua('"ERR:YIELD_NOT_FOUND|YIELD_" .. n')} end
+end
+local function setFocus(y, flags, data)
+    local tp = {{}}
+    tp[CityCommandTypes.PARAM_YIELD_TYPE] = y
+    tp[CityCommandTypes.PARAM_FLAGS] = flags
+    tp[CityCommandTypes.PARAM_DATA0] = data
+    CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tp)
+end
+local changed = 0
+for row in GameInfo.Yields() do
+    local n = row.YieldType:gsub("^YIELD_", "")
+    local y = row.Index
+    local fav, dis = citz:IsFavoredYield(y), citz:IsDisfavoredYield(y)
+    if want[n] then
+        if dis then setFocus(y, 1, 0); changed = changed + 1 end
+        if not fav then setFocus(y, 0, 1); changed = changed + 1 end
+    else
+        if fav then setFocus(y, 0, 0); changed = changed + 1 end
+        if clearAll and dis then setFocus(y, 1, 0); changed = changed + 1 end
     end
 end
--- Set new focus
-local tParams = {{}}
-tParams[CityCommandTypes.PARAM_YIELD_TYPE] = yRow.Index
-tParams[CityCommandTypes.PARAM_FLAGS] = 1
-CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tParams)
-print("OK:FOCUS_SET|{yield_name}|favored")
+if clearAll then print("OK:FOCUS_CLEARED|" .. changed .. " changes")
+else print("OK:FOCUS_SET|{label}|favored") end
 print("{SENTINEL}")
 """
+
+
+def parse_yield_focus(lines: list[str]) -> tuple[set[str], set[str]] | None:
+    """Parse FOCUS| lines into (favored, disfavored) short names like FOOD.
+
+    Returns None unless the reply is complete: it needs the FOCUSEND| count
+    marker matching the FOCUS| lines, and no ERR: line.
+    """
+    fav: set[str] = set()
+    dis: set[str] = set()
+    seen = 0
+    end: int | None = None
+    for line in lines:
+        if line.startswith("ERR:"):
+            return None
+        if line.startswith("FOCUSEND|"):
+            try:
+                end = int(line.split("|")[1])
+            except (ValueError, IndexError):
+                return None
+        elif line.startswith("FOCUS|"):
+            parts = line.split("|")
+            if len(parts) < 3:
+                return None
+            seen += 1
+            name = parts[1].replace("YIELD_", "", 1)
+            if parts[2] == "favored":
+                fav.add(name)
+            elif parts[2] == "disfavored":
+                dis.add(name)
+    if end is None or end != seen or seen == 0:
+        return None
+    return fav, dis
+
+
+def build_lock_tile(city_id: int, x: int, y: int, lock: bool = True) -> str:
+    """Lock or unlock the citizen on a tile, idempotently (InGame context).
+
+    MANAGE toggles, so the state is read first and the command is only sent
+    when a change is needed (a replayed chunk therefore re-checks the state).
+    Wanted state: lock = worked and locked; unlock = not locked. Prints
+    OK:LOCK_REQUESTED|citizens|locked|food (state before the request) or
+    OK:LOCK_NOOP|citizens|locked|food when it is already as wanted.
+    """
+    x, y = int(x), int(y)
+    want_lock = "true" if lock else "false"
+    return f"""
+{_lua_get_city(city_id)}
+local plot = Map.GetPlot({x}, {y})
+if plot == nil then {_bail(f"ERR:NO_TILE|No tile at ({x},{y})")} end
+local tp = {{}}
+tp[CityCommandTypes.PARAM_MANAGE_CITIZEN] = true
+local r = CityManager.GetCommandTargets(pCity, CityCommandTypes.MANAGE, tp)
+local plots = r and r[CityCommandResults.PLOTS] or {{}}
+local pIdx = plot:GetIndex()
+local at = nil
+for i, id in pairs(plots) do if id == pIdx then at = i end end
+if at == nil then {_bail(f"ERR:NOT_MANAGEABLE|Tile ({x},{y}) can't be worked by this city")} end
+local n = r[CityCommandResults.CITIZENS][at]
+local l = r[CityCommandResults.LOCKED_CITIZENS][at]
+local food = string.format("%.1f", pCity:GetGrowth():GetFoodSurplus())
+local wantLock = {want_lock}
+local done
+if wantLock then done = (n > 0 and l > 0) else done = (l == 0) end
+if done then
+    print("OK:LOCK_NOOP|" .. n .. "|" .. l .. "|" .. food)
+    print("{SENTINEL}")
+    return
+end
+local rp = {{}}
+rp[CityCommandTypes.PARAM_MANAGE_CITIZEN] = true
+rp[CityCommandTypes.PARAM_X] = {x}
+rp[CityCommandTypes.PARAM_Y] = {y}
+CityManager.RequestCommand(pCity, CityCommandTypes.MANAGE, rp)
+print("OK:LOCK_REQUESTED|" .. n .. "|" .. l .. "|" .. food)
+print("{SENTINEL}")
+"""
+
+
+def build_tile_citizen_state(city_id: int, x: int, y: int) -> str:
+    """Print TSTATE|citizens|locked|food_surplus for one tile of a city (InGame).
+
+    Prints TSTATE|MISSING if the tile is not in the city's manageable list.
+    """
+    x, y = int(x), int(y)
+    return f"""
+{_lua_get_city(city_id)}
+local plot = Map.GetPlot({x}, {y})
+if plot == nil then {_bail("ERR:NO_TILE|No such tile")} end
+local tp = {{}}
+tp[CityCommandTypes.PARAM_MANAGE_CITIZEN] = true
+local r = CityManager.GetCommandTargets(pCity, CityCommandTypes.MANAGE, tp)
+local plots = r and r[CityCommandResults.PLOTS] or {{}}
+local pIdx = plot:GetIndex()
+for i, id in pairs(plots) do
+    if id == pIdx then
+        print("TSTATE|" .. r[CityCommandResults.CITIZENS][i] .. "|" .. r[CityCommandResults.LOCKED_CITIZENS][i]
+            .. "|" .. string.format("%.1f", pCity:GetGrowth():GetFoodSurplus()))
+        print("{SENTINEL}")
+        return
+    end
+end
+print("TSTATE|MISSING")
+print("{SENTINEL}")
+"""
+
+
+def parse_tile_citizen_state(lines: list[str]) -> tuple[int, int, float] | None:
+    """(citizens, locked, food) or None if missing, absent or unparseable."""
+    for line in lines:
+        if line.startswith("TSTATE|"):
+            p = line.split("|")
+            try:
+                return int(p[1]), int(p[2]), float(p[3])
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def parse_lock_requested(result: str) -> tuple[bool, int, int, float] | None:
+    """Parse "LOCK_REQUESTED|n|l|food" or "LOCK_NOOP|n|l|food" (OK: stripped).
+
+    Returns (command_sent, citizens, locked, food) or None.
+    """
+    for prefix, sent in (("LOCK_REQUESTED|", True), ("LOCK_NOOP|", False)):
+        if result.startswith(prefix):
+            p = result.split("|")
+            try:
+                return sent, int(p[1]), int(p[2]), float(p[3])
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def build_citizen_audit_query(city_id: int | None = None) -> str:
+    """Per-city worked vs free tile audit (InGame context).
+
+    Tile value = (food-2) + prod + 0.5*gold + science + 0.75*culture + 0.5*faith.
+    Prints CITY| then CTILE| lines for the 2 worst UNLOCKED worked tiles (W),
+    the 2 best free (F), and every locked tile (L). District tiles are
+    ignored. City names have "|" replaced and come last on the CITY| line.
+    """
+    only = "nil" if city_id is None else str(int(city_id) % 65536)
+    return f"""
+local me = Game.GetLocalPlayer()
+local only = {only}
+local function val(p)
+    return (p:GetYield(0) - 2) + p:GetYield(1) + 0.5 * p:GetYield(2) + p:GetYield(3)
+        + 0.75 * p:GetYield(4) + 0.5 * p:GetYield(5)
+end
+local names = {{"FOOD", "PRODUCTION", "GOLD", "SCIENCE", "CULTURE", "FAITH"}}
+local function tileLine(kind, e)
+    local p = e.p
+    print("CTILE|" .. kind .. "|" .. p:GetX() .. "," .. p:GetY() .. "|"
+        .. p:GetYield(0) .. "," .. p:GetYield(1) .. "," .. p:GetYield(2) .. ","
+        .. p:GetYield(3) .. "," .. p:GetYield(4) .. "," .. p:GetYield(5)
+        .. "|" .. string.format("%.2f", e.v) .. "|" .. e.l)
+end
+for _, c in Players[me]:GetCities():Members() do
+    if only == nil or c:GetID() % 65536 == only then
+        local cz = c:GetCitizens()
+        local fav, dis = {{}}, {{}}
+        for y = 0, 5 do
+            if cz:IsFavoredYield(y) then table.insert(fav, names[y + 1]) end
+            if cz:IsDisfavoredYield(y) then table.insert(dis, names[y + 1]) end
+        end
+        local tp = {{}}
+        tp[CityCommandTypes.PARAM_MANAGE_CITIZEN] = true
+        local r = CityManager.GetCommandTargets(c, CityCommandTypes.MANAGE, tp)
+        local worked, free, locked = {{}}, {{}}, {{}}
+        local nWorked = 0
+        if r and r[CityCommandResults.PLOTS] then
+            for i, id in pairs(r[CityCommandResults.PLOTS]) do
+                local p = Map.GetPlotByIndex(id)
+                if p and p:GetDistrictType() < 0 then
+                    local n = r[CityCommandResults.CITIZENS][i]
+                    local l = r[CityCommandResults.LOCKED_CITIZENS][i]
+                    local e = {{p = p, v = val(p), l = l}}
+                    if n > 0 then nWorked = nWorked + 1 end
+                    if l > 0 then
+                        table.insert(locked, e)
+                    elseif n > 0 then
+                        table.insert(worked, e)
+                    else
+                        table.insert(free, e)
+                    end
+                end
+            end
+        end
+        table.sort(worked, function(a, b) return a.v < b.v end)
+        table.sort(free, function(a, b) return a.v > b.v end)
+        local cname = Locale.Lookup(c:GetName()):gsub("|", "/")
+        print("CITY|" .. c:GetID() .. "|" .. c:GetPopulation()
+            .. "|" .. string.format("%.1f", c:GetGrowth():GetFoodSurplus())
+            .. "|" .. table.concat(fav, ",") .. "|" .. table.concat(dis, ",")
+            .. "|" .. nWorked .. "|" .. #free .. "|" .. cname)
+        for k = 1, 2 do if worked[k] then tileLine("W", worked[k]) end end
+        for k = 1, 2 do if free[k] then tileLine("F", free[k]) end end
+        for _, e in ipairs(locked) do tileLine("L", e) end
+    end
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_citizen_audit(lines: list[str]) -> list[CitizenAudit]:
+    """Parse CITY| and CTILE| lines from build_citizen_audit_query."""
+    out: list[CitizenAudit] = []
+    for line in lines:
+        try:
+            if line.startswith("CITY|"):
+                p = line.split("|")
+                out.append(
+                    CitizenAudit(
+                        city_id=int(p[1]),
+                        population=int(p[2]),
+                        food_surplus=float(p[3]),
+                        favored=[v for v in p[4].split(",") if v],
+                        disfavored=[v for v in p[5].split(",") if v],
+                        worked_count=int(p[6]),
+                        free_count=int(p[7]),
+                        name="|".join(p[8:]),
+                    )
+                )
+            elif line.startswith("CTILE|") and out:
+                p = line.split("|")
+                x, y = p[2].split(",")
+                f, pr, g, sc, cu, fa = (int(v) for v in p[3].split(","))
+                tile = CitizenTile(
+                    x=int(x),
+                    y=int(y),
+                    food=f,
+                    production=pr,
+                    gold=g,
+                    science=sc,
+                    culture=cu,
+                    faith=fa,
+                    value=float(p[4]),
+                    locked=int(p[5]) > 0,
+                )
+                city = out[-1]
+                if p[1] == "W":
+                    city.worst_worked.append(tile)
+                elif p[1] == "F":
+                    city.best_free.append(tile)
+                elif p[1] == "L":
+                    city.locked_tiles.append(tile)
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+# Nuclear accident tiers (Expansion2_RandomEvents.xml MinTurnAtRisk) and the
+# reactor age that triggers a warning (2 turns before the first tier).
+REACTOR_ACCIDENT_TURNS = (10, 20, 30)
+REACTOR_WARN_AGE = 8
+
+
+def build_reactor_query() -> str:
+    """InGame: reactor age and accident tier for each of our Nuclear Power Plants.
+
+    BUILDING_POWER_PLANT is the nuclear plant (PROJECT_RECOMMISSION_REACTOR
+    requires it). Prints REACTOR|city_id|age|threshold|name; nothing in
+    rulesets without the fallout manager.
+    """
+    return f"""
+local me = Game.GetLocalPlayer()
+local okF, fm = pcall(function() return Game.GetFalloutManager() end)
+local row = GameInfo.Buildings["BUILDING_POWER_PLANT"]
+if okF and fm ~= nil and row ~= nil then
+    for _, c in Players[me]:GetCities():Members() do
+        local has = false
+        pcall(function() has = c:GetBuildings():HasBuilding(row.Index) end)
+        if has then
+            local age, th = 0, 0
+            pcall(function() age = fm:GetReactorAge(c) or 0 end)
+            pcall(function() th = fm:GetReactorAccidentThreshold(c) or 0 end)
+            local name = Locale.Lookup(c:GetName()):gsub("|", "/")
+            print("REACTOR|" .. c:GetID() .. "|" .. age .. "|" .. th .. "|" .. name)
+        end
+    end
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_reactors(lines: list[str]) -> list[dict]:
+    """Parse REACTOR| lines into dicts: city_id, age, threshold, name."""
+    out: list[dict] = []
+    for line in lines:
+        if not line.startswith("REACTOR|"):
+            continue
+        p = line.split("|")
+        try:
+            out.append(
+                {
+                    "city_id": int(p[1]),
+                    "age": int(p[2]),
+                    "threshold": int(p[3]),
+                    "name": "|".join(p[4:]),
+                }
+            )
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+def reactor_at_risk(age: int, threshold: int) -> bool:
+    return age >= REACTOR_WARN_AGE or threshold > 0
+
+
+def reactor_risk_message(name: str, age: int, threshold: int) -> str:
+    minor, major, cata = REACTOR_ACCIDENT_TURNS
+    now = f" (accident tier {threshold}/3 possible now)" if threshold > 0 else ""
+    return (
+        f"{name} reactor age {age}{now}: minor accident risk at {minor}, "
+        f"major {major}, catastrophic {cata}; queue PROJECT_RECOMMISSION_REACTOR"
+    )
 
 
 def parse_cities_response(lines: list[str]) -> tuple[list[CityInfo], list[str]]:

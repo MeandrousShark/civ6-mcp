@@ -353,28 +353,14 @@ async def _check_victory_proximity(gs: GameState) -> list[lq.TurnEvent]:
                             message=f"Diplomatic race: {parts[1]} has {dvp}/20 DVP.",
                         )
                     )
-        elif line.startswith("SCI_THREAT|"):
-            if enabled and "VICTORY_TECHNOLOGY" not in enabled:
-                continue
-            parts = line.split("|")
-            if len(parts) >= 4:
-                vp, needed = int(parts[2]), int(parts[3])
-                if vp >= needed - 1:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=1,
-                            category="victory",
-                            message=f"!! SCIENCE VICTORY IMMINENT: {parts[1]} has {vp}/{needed} space race projects!",
-                        )
-                    )
-                elif vp >= 1:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=2,
-                            category="victory",
-                            message=f"Science race: {parts[1]} has {vp}/{needed} space race projects.",
-                        )
-                    )
+    if not enabled or "VICTORY_TECHNOLOGY" in enabled:
+        try:
+            for priority, message in lq.space_threat_events(await gs.get_space_race()):
+                events.append(
+                    lq.TurnEvent(priority=priority, category="victory", message=message)
+                )
+        except Exception:
+            log.warning("Space race check failed", exc_info=True)
     return events
 
 
@@ -420,6 +406,21 @@ async def _check_empire_warnings(
                         message=f"LOYALTY WARNING: {cs.name} at {cs.loyalty:.0f} loyalty ({cs.loyalty_per_turn:+.1f}/t)",
                     )
                 )
+
+    # --- Nuclear reactor age (accidents start at 10 turns) ---
+    try:
+        for r in lq.parse_reactors(await gs.conn.execute_write(lq.build_reactor_query())):
+            if lq.reactor_at_risk(r["age"], r["threshold"]):
+                events.append(
+                    lq.TurnEvent(
+                        priority=1 if r["threshold"] > 0 else 2,
+                        category="city",
+                        message="REACTOR RISK: "
+                        + lq.reactor_risk_message(r["name"], r["age"], r["threshold"]),
+                    )
+                )
+    except Exception:
+        log.debug("Reactor check failed", exc_info=True)
 
     # --- Resource cap (from snapshot stockpiles) ---
     if snap:

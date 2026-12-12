@@ -793,7 +793,7 @@ async def spy_action(
         action: 'travel' to move spy to a city, or a mission type to launch a mission.
             Mission types: COUNTERSPY, GAIN_SOURCES, SIPHON_FUNDS, STEAL_TECH_BOOST,
             SABOTAGE_PRODUCTION, GREAT_WORK_HEIST, RECRUIT_PARTISANS,
-            NEUTRALIZE_GOVERNOR, FABRICATE_SCANDAL
+            NEUTRALIZE_GOVERNOR, FABRICATE_SCANDAL, DISRUPT_ROCKETRY (hits the rival Spaceport district)
         target_x: X coordinate of the target city tile
         target_y: Y coordinate of the target city tile
 
@@ -972,6 +972,12 @@ async def get_builder_tasks(ctx: Context) -> str:
     - URGENT: Pillaged improvements (yield loss), unimproved strategic resources
     - HIGH: Unimproved luxury/bonus resources
     - NORMAL: Empty tiles that could benefit from farms/mines/lumber mills
+
+    Tasks are labeled with the city that owns the tile. National Park tiles
+    are skipped. Flooded tiles (sea level rise) are listed separately under
+    FLOODED: improvements there can't be built or repaired until the city has
+    a Flood Barrier. Tiles lost to the sea are listed under SUBMERGED. Don't
+    send builders to either.
 
     Call this before issuing builder orders each turn.
     """
@@ -2601,6 +2607,59 @@ async def purchase_tile(ctx: Context, city_id: int, x: int, y: int) -> str:
     return result
 
 
+@mcp.tool()
+async def swap_tile(
+    ctx: Context, city_id: int, x: int | None = None, y: int | None = None
+) -> str:
+    """Move one of your tiles from another of your cities to this city (free).
+
+    Args:
+        city_id: City that should take the tile
+        x: Tile X coordinate (omit x and y to list the tiles this city can take)
+        y: Tile Y coordinate
+
+    Without x/y, lists the swappable tiles and which city owns each now. With
+    x/y, swaps the tile if it is a valid target and verifies the new owner.
+    A National Park needs all 4 of its tiles owned by the same city; use this
+    to pull the odd tile over. See get_tile_swap_audit for a whole-empire view.
+    """
+    gs = _get_game(ctx)
+    if (x is None) != (y is None):
+        return "Error: give both x and y, or neither to list swappable tiles"
+    if x is None or y is None:
+
+        async def _list():
+            tiles = await gs.get_swappable_tiles(city_id)
+            return nr.narrate_swappable_tiles(city_id, tiles)
+
+        return await _logged(ctx, "swap_tile", {"city_id": city_id}, _list)
+    result = await _logged(
+        ctx,
+        "swap_tile",
+        {"city_id": city_id, "x": x, "y": y},
+        lambda: gs.swap_tile(city_id, x, y),
+    )
+    _get_camera(ctx).push(x, y, f"swap tile ({x},{y})")
+    return result
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_tile_swap_audit(ctx: Context) -> str:
+    """Find tiles that another of your cities could work better.
+
+    Lists tiles owned by a city more than 3 tiles away (so it can't work them)
+    that another of your cities has within 3 tiles, with the tile yields
+    (food/production/gold), resource, improvement, water and flooded flags,
+    and whether the candidate city can swap it now. Use swap_tile to act.
+    """
+    gs = _get_game(ctx)
+
+    async def _run():
+        return nr.narrate_tile_swap_audit(await gs.get_tile_swap_audit())
+
+    return await _logged(ctx, "get_tile_swap_audit", {}, _run)
+
+
 # ---------------------------------------------------------------------------
 # Government change
 # ---------------------------------------------------------------------------
@@ -2836,11 +2895,16 @@ async def set_city_focus(ctx: Context, city_id: int, focus: str) -> str:
 
     Args:
         city_id: City ID
-        focus: One of: food, production, gold, science, culture, faith, default
-               'default' clears all focus settings.
+        focus: One yield or a comma list, e.g. "food,production". Options:
+               food, production, gold, science, culture, faith, default.
+
+    Every listed yield is favored; any other favored yield is cleared.
+    Yields the city is set to ignore are left alone unless listed (then the
+    ignore is cleared) or you use 'default', which clears all focus settings.
+    The result is read back from the game.
 
     Cities automatically assign citizens to tiles. This biases the AI
-    toward the chosen yield type when assigning new citizens.
+    toward the chosen yield types when assigning citizens.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -2849,6 +2913,58 @@ async def set_city_focus(ctx: Context, city_id: int, focus: str) -> str:
         {"city_id": city_id, "focus": focus},
         lambda: gs.set_city_focus(city_id, focus),
     )
+
+
+@mcp.tool()
+async def lock_tile(
+    ctx: Context, city_id: int, x: int, y: int, lock: bool = True
+) -> str:
+    """Lock or unlock a citizen on a tile (city screen's lock icon).
+
+    Args:
+        city_id: City ID
+        x: Tile X coordinate
+        y: Tile Y coordinate
+        lock: True (default) to work and lock the tile, False to unlock it
+
+    Idempotent: if the tile is already in the wanted state nothing is sent
+    (result NOOP). Locking an unworked tile makes the city move a citizen
+    there (the game picks which one) and keeps it there; unlocking leaves the
+    citizen but lets the city governor move it again. Success is only
+    reported once the game shows the wanted state, with the food surplus
+    before and after. Use get_citizen_audit to find tiles worth locking.
+    """
+    gs = _get_game(ctx)
+    result = await _logged(
+        ctx,
+        "lock_tile",
+        {"city_id": city_id, "x": x, "y": y, "lock": lock},
+        lambda: gs.lock_tile(city_id, x, y, lock),
+    )
+    _get_camera(ctx).push(x, y, f"lock tile ({x},{y})")
+    return result
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_citizen_audit(ctx: Context, city_id: int | None = None) -> str:
+    """Audit how each city's citizens are placed on tiles.
+
+    Args:
+        city_id: Limit to one city (default: all cities)
+
+    Per city: yield focus, population, food surplus, worked vs free tiles
+    (district tiles ignored), the 2 worst unlocked worked tiles and 2 best
+    free tiles, and locked tiles. Tiles are scored as (food-2) + production + 0.5 gold +
+    science + 0.75 culture + 0.5 faith (a citizen eats 2 food). Flags SWAP
+    when the best free tile beats the worst worked one, and cities whose
+    focus is not food+production. Fix with lock_tile or set_city_focus.
+    """
+    gs = _get_game(ctx)
+
+    async def _run():
+        return nr.narrate_citizen_audit(await gs.get_citizen_audit(city_id))
+
+    return await _logged(ctx, "get_citizen_audit", {"city_id": city_id}, _run)
 
 
 # ---------------------------------------------------------------------------

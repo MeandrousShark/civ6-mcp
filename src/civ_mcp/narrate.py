@@ -94,8 +94,11 @@ def narrate_overview(ov: lq.GameOverview) -> str:
         elif ov.era_score < ov.era_dark_threshold:
             deficit = ov.era_dark_threshold - ov.era_score
             score_status = f" !! {deficit} short of avoiding Dark Age"
+        ends = ""
+        if ov.era_turns_left > 0:
+            ends = f" (ends in {ov.era_turns_left} turn{'s' if ov.era_turns_left != 1 else ''})"
         lines.append(
-            f"Era: {ov.era_name} | Score: {ov.era_score} (Dark: {ov.era_dark_threshold}, Golden: {ov.era_golden_threshold}){score_status}"
+            f"Era: {ov.era_name}{ends} | Score: {ov.era_score} (Dark: {ov.era_dark_threshold}, Golden: {ov.era_golden_threshold}){score_status}"
         )
     if ov.rankings:
         all_scores = [(ov.civ_name, ov.score)] + [
@@ -142,7 +145,7 @@ def narrate_spies(spies: list[lq.SpyInfo]) -> str:
     lines.append(
         "  Mission types: COUNTERSPY, GAIN_SOURCES, SIPHON_FUNDS, STEAL_TECH_BOOST,"
         " SABOTAGE_PRODUCTION, GREAT_WORK_HEIST, RECRUIT_PARTISANS,"
-        " NEUTRALIZE_GOVERNOR, FABRICATE_SCANDAL"
+        " NEUTRALIZE_GOVERNOR, FABRICATE_SCANDAL, DISRUPT_ROCKETRY (targets the Spaceport)"
     )
     return "\n".join(lines)
 
@@ -238,13 +241,20 @@ def narrate_units(
 def narrate_builder_tasks(
     tasks: list[lq.BuilderTask], builders: list[lq.BuilderInfo]
 ) -> str:
+    unworkable = [t for t in tasks if t.priority in lq.UNWORKABLE_PRIORITIES]
+    tasks = [t for t in tasks if t.priority not in lq.UNWORKABLE_PRIORITIES]
     if not builders:
-        return "No builders with charges available."
+        if not unworkable:
+            return "No builders with charges available."
+        lines = ["No builders with charges available."]
+        _append_unworkable(lines, unworkable)
+        return "\n".join(lines)
     idle = [b for b in builders if b.moves > 0]
     lines = [f"=== BUILDER TASKS ({len(tasks)} tasks, {len(idle)} idle builders) ==="]
     if not tasks:
         lines.append("")
         lines.append("No tiles need improvement in your territory.")
+        _append_unworkable(lines, unworkable)
         lines.append("")
         _append_builder_list(lines, builders)
         return "\n".join(lines)
@@ -285,9 +295,29 @@ def narrate_builder_tasks(
                 f"  ({t.x},{t.y}): {action} [city: {t.city_name}]{builder_str}"
             )
 
+    _append_unworkable(lines, unworkable)
     lines.append("")
     _append_builder_list(lines, builders)
     return "\n".join(lines)
+
+
+def _append_unworkable(lines: list[str], tasks: list[lq.BuilderTask]) -> None:
+    sections = (
+        ("flooded", "FLOODED (needs Flood Barrier, can't repair):"),
+        ("submerged", "SUBMERGED (lost to the sea, can't be improved):"),
+    )
+    for pri, header in sections:
+        group = [t for t in tasks if t.priority == pri]
+        if not group:
+            continue
+        lines.append("")
+        lines.append(header)
+        for t in group:
+            if t.resource_class == "pillaged":
+                what = f"{t.resource} (pillaged)"
+            else:
+                what = t.improvement.replace("IMPROVEMENT_", "")
+            lines.append(f"  ({t.x},{t.y}) {what} [{t.city_name}]")
 
 
 def _append_builder_list(lines: list[str], builders: list[lq.BuilderInfo]) -> None:
@@ -1380,6 +1410,97 @@ def narrate_purchasable_tiles(tiles: list[lq.PurchasableTile]) -> str:
     return "\n".join(lines)
 
 
+def narrate_swappable_tiles(city_id: int, tiles: list[lq.SwappableTile]) -> str:
+    if not tiles:
+        return "No tiles can be swapped to this city."
+    lines = [f"{len(tiles)} tiles city {city_id} can take from another city:"]
+    for t in sorted(tiles, key=lambda t: (t.owner_city, t.x, t.y)):
+        if t.owner_city:
+            lines.append(
+                f"  ({t.x},{t.y}): owned by {t.owner_city} ({t.owner_distance} tiles away)"
+            )
+        else:
+            lines.append(f"  ({t.x},{t.y}): no current owner city")
+    return "\n".join(lines)
+
+
+def narrate_tile_swap_audit(rows: list[lq.TileSwapAuditRow]) -> str:
+    if not rows:
+        return "No owned tiles are out of their owner's range (3) while in range of another city."
+    rows = sorted(rows, key=lambda r: (r.swappable is not True, r.is_water, r.x, r.y))
+    n_swap = sum(1 for r in rows if r.swappable)
+    lines = [
+        f"TILE SWAP AUDIT: {len(rows)} (tile, candidate city) pairs, {n_swap} swappable now",
+        "Tiles owned by a city more than 3 away but within 3 of another of our cities.",
+    ]
+    for r in rows:
+        tags = []
+        if r.resource:
+            tags.append(r.resource)
+        if r.improvement:
+            tags.append(r.improvement)
+        if r.is_water:
+            tags.append("WATER")
+        if r.is_flooded:
+            tags.append("FLOODED")
+        extra = f" [{', '.join(tags)}]" if tags else ""
+        state = {True: "SWAPPABLE", False: "not swappable"}.get(
+            r.swappable, "swappable unknown (target query failed)"
+        )
+        lines.append(
+            f"  ({r.x},{r.y}) {r.food}F/{r.production}P/{r.gold}G{extra}: "
+            f"owner {r.owner_city} ({r.owner_distance}) -> "
+            f"{r.candidate_city} id:{r.candidate_city_id} ({r.candidate_distance}) {state}"
+        )
+    return "\n".join(lines)
+
+
+def narrate_citizen_audit(audits: list[lq.CitizenAudit]) -> str:
+    if not audits:
+        return "No cities found."
+
+    def tile(t: lq.CitizenTile) -> str:
+        bits = [
+            f"{v}{k}"
+            for v, k in (
+                (t.food, "F"),
+                (t.production, "P"),
+                (t.gold, "G"),
+                (t.science, "S"),
+                (t.culture, "C"),
+                (t.faith, "Fa"),
+            )
+        ]
+        lock = " LOCKED" if t.locked else ""
+        return f"({t.x},{t.y}) {' '.join(bits)} v={t.value:.1f}{lock}"
+
+    lines = ["=== CITIZEN AUDIT (tile value = (food-2) + prod + 0.5 gold + sci + 0.75 cul + 0.5 faith) ==="]
+    for a in audits:
+        focus = ",".join(n.lower() for n in a.favored) or "none"
+        if a.disfavored:
+            focus += f" (ignoring {','.join(n.lower() for n in a.disfavored)})"
+        lines.append(
+            f"{a.name} (id:{a.city_id}) pop {a.population}, food {a.food_surplus:+.1f}, "
+            f"focus: {focus}, worked {a.worked_count}, free {a.free_count}"
+        )
+        for t in a.worst_worked:
+            lines.append(f"  worst unlocked worked: {tile(t)}")
+        for t in a.best_free:
+            lines.append(f"  best free:    {tile(t)}")
+        if a.worst_worked and a.best_free and a.best_free[0].value > a.worst_worked[0].value:
+            w, f = a.worst_worked[0], a.best_free[0]
+            lines.append(
+                f"  !! SWAP: free ({f.x},{f.y}) v={f.value:.1f} beats worked "
+                f"({w.x},{w.y}) v={w.value:.1f}"
+                f" -> lock_tile({a.city_id}, {f.x}, {f.y})"
+            )
+        if set(a.favored) != {"FOOD", "PRODUCTION"}:
+            lines.append("  !! focus is not food+production")
+        if a.locked_tiles:
+            lines.append("  locked: " + "; ".join(tile(t) for t in a.locked_tiles))
+    return "\n".join(lines)
+
+
 def narrate_great_people(gp: list[lq.GreatPersonInfo]) -> str:
     if not gp:
         return "No Great People in timeline."
@@ -1674,6 +1795,29 @@ def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
     return "\n".join(lines)
 
 
+_SPACE_LABELS = ("Satellite", "Moon", "Mars", "Exoplanet")
+
+
+def _space_count(p: lq.VictoryPlayerProgress) -> int:
+    return sum(1 for d in (p.space_done or []) if d)
+
+
+def _space_summary(p: lq.VictoryPlayerProgress) -> str:
+    """e.g. "2/4 projects (Satellite, Moon) | 3 spaceport(s) | 80 techs"."""
+    if p.space_done is None:
+        proj = "projects unknown"
+    else:
+        done = [lbl for lbl, d in zip(_SPACE_LABELS, p.space_done) if d]
+        proj = f"{len(done)}/4 projects" + (f" ({', '.join(done)})" if done else "")
+        if any(d is None for d in p.space_done):
+            proj += " [some unknown]"
+    parts = [proj, f"{p.spaceports} spaceport(s)", f"{p.techs_researched} techs"]
+    exo_launched = bool(p.space_done and len(p.space_done) > 3 and p.space_done[3])
+    if exo_launched or p.science_vp > 0:
+        parts.append(f"Exoplanet ship {p.science_vp:g}/{p.science_vp_needed:g} light years")
+    return " | ".join(parts)
+
+
 def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
     if not vp.players:
         return "No victory data available."
@@ -1713,18 +1857,18 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
 
     # --- Science Victory ---
     if all_enabled or "VICTORY_TECHNOLOGY" in ev:
-        lines.append("SCIENCE VICTORY (launch 4 space projects = 50 VP)")
+        lines.append(
+            "SCIENCE VICTORY (Satellite, Moon, Mars, Exoplanet launches, "
+            "then the Exoplanet ship must travel)"
+        )
         sci_sorted = sorted(
-            vp.players, key=lambda p: (p.science_vp, p.techs_researched), reverse=True
+            vp.players,
+            key=lambda p: (_space_count(p), p.science_vp, p.techs_researched),
+            reverse=True,
         )
         for p in sci_sorted:
             marker = " <--" if us and p.player_id == us.player_id else ""
-            sp_info = ""
-            if p.spaceports > 0 or p.space_progress:
-                sp_info = f" | {p.spaceports} spaceport(s) [{p.space_progress}]"
-            lines.append(
-                f"  {p.name}: {p.science_vp}/{p.science_vp_needed} VP | {p.techs_researched} techs{sp_info}{marker}"
-            )
+            lines.append(f"  {p.name}: {_space_summary(p)}{marker}")
 
         if vp.space_projects:
             lines.append("")
@@ -1868,12 +2012,12 @@ def narrate_victory_progress(vp: lq.VictoryProgress) -> str:
             best_label = (
                 f"best known: {sci_leader.name} ({sci_leader.techs_researched})"
             )
-            if us.science_vp > 0:
+            if _space_count(us) > 0 or us.science_vp > 0:
                 assessments.append(
                     (
                         "Science",
                         80,
-                        f"Space race started ({us.science_vp}/{us.science_vp_needed} VP)",
+                        f"Space race started ({_space_count(us)}/4 projects)",
                     )
                 )
             elif sci_gap <= 5:

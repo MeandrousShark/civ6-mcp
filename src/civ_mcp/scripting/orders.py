@@ -229,7 +229,12 @@ def apply_standing_orders(
     if plan.builders == "auto":
         bt = civ.builder_tasks()
         tasks = sorted(
-            _get(bt, "tasks") or [],
+            # Flooded or submerged tiles can't be built on or repaired
+            [
+                t
+                for t in _get(bt, "tasks") or []
+                if _get(t, "priority") not in ("flooded", "submerged")
+            ],
             key=lambda t: PRIORITY_ORDER.get(str(_get(t, "priority")).lower(), 3),
         )
         builders = list(_get(bt, "builders") or [])
