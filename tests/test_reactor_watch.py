@@ -159,3 +159,79 @@ def test_capture_records_reactors_and_survives_failure():
     gs.conn.execute_write = boom
     snap = asyncio.run(sn.capture(gs))
     assert snap["reactors"] == [] and any(e.startswith("reactors:") for e in snap["errors"])
+
+
+# World Congress warning -------------------------------------------------------
+
+
+def _wc_snap(turns, in_session=False, favor=120):
+    s = _snap([])
+    s["overview"] = {"research": "TECH_X", "civic": "CIVIC_Y", "era": "Modern"}
+    s["wc"] = {"turns": turns, "in_session": in_session, "favor": favor, "resolutions": 3}
+    return s
+
+
+def _wc_wires(rep):
+    return [w for w in rep["tripwires"] if w["kind"] == "WC_SOON"]
+
+
+def test_wc_soon_tripwire_one_turn_away():
+    rep = sn.build_report(_wc_snap(1), None, None)
+    assert [w["msg"] for w in _wc_wires(rep)] == [
+        "World Congress in 1 turn: queue votes with queue_wc_votes BEFORE end_turn (favor 120)"
+    ]
+    text = sn.render(rep)
+    assert "!! WC_SOON" in text and "WC in 1 turn" in text
+
+
+def test_wc_soon_tripwire_fires_this_turn_or_in_session():
+    for kw in ({"turns": 0}, {"turns": 7, "in_session": True}):
+        rep = sn.build_report(_wc_snap(**kw), None, None)
+        assert "fires this turn" in _wc_wires(rep)[0]["msg"]
+        assert "WC this turn" in sn.render(rep)
+
+
+def test_wc_no_tripwire_further_out_and_line_threshold():
+    rep = sn.build_report(_wc_snap(3), None, None)
+    assert not _wc_wires(rep)
+    assert "WC in 3 turns" in sn.render(rep)
+    rep = sn.build_report(_wc_snap(6), None, None)
+    assert "WC in" not in sn.render(rep) and not _wc_wires(rep)
+
+
+def test_wc_absent_or_unknown_is_silent():
+    for wc in (None, {"turns": -1, "in_session": False, "favor": 0}):
+        s = _snap([])
+        s["wc"] = wc
+        rep = sn.build_report(s, None, None)
+        assert not _wc_wires(rep) and "WC" not in sn.render(rep)
+
+
+def test_capture_records_wc_and_tolerates_missing_congress():
+    import asyncio
+
+    gs = ts.FakeGS([ts._unit(65536, 5, 5)], [ts._city(1, "Rome", 4, 4)], [], [], ["---END---"])
+
+    async def wc():
+        return lq.WorldCongressStatus(
+            is_in_session=False, turns_until_next=1, favor=55, max_votes=5,
+            favor_costs=[], resolutions=[], proposals=[],
+        )
+
+    gs.get_world_congress = wc
+    snap = asyncio.run(sn.capture(gs))
+    assert snap["wc"] == {"turns": 1, "in_session": False, "favor": 55, "resolutions": 0}
+
+    async def unsupported():
+        raise ValueError("no world congress in this ruleset")
+
+    gs.get_world_congress = unsupported
+    snap = asyncio.run(sn.capture(gs))
+    assert snap["wc"] is None and not any("world_congress" in e for e in snap["errors"])
+
+    async def down():
+        raise RuntimeError("lua down")
+
+    gs.get_world_congress = down
+    snap = asyncio.run(sn.capture(gs))
+    assert snap["wc"] is None and any("world_congress" in e for e in snap["errors"])

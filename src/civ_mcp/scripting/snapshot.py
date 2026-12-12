@@ -225,6 +225,21 @@ async def capture(gs: Any) -> dict:
     except Exception as e:
         errors.append(f"reactors: {e}")
 
+    wc: dict | None = None
+    try:
+        st = await gs.get_world_congress()
+        if st.turns_until_next >= 0 or st.is_in_session:
+            wc = {
+                "turns": st.turns_until_next,
+                "in_session": bool(st.is_in_session),
+                "favor": st.favor,
+                "resolutions": len(st.resolutions or []),
+            }
+    except ValueError:
+        pass  # ruleset without a World Congress
+    except Exception as e:
+        errors.append(f"world_congress: {e}")
+
     ov_d = _jsonable(ov)
     ov_d.pop("rankings", None)
     unit_rows = []
@@ -248,6 +263,7 @@ async def capture(gs: Any) -> dict:
         "map": map_info,
         "space": space,
         "reactors": reactors,
+        "wc": wc,
         "errors": errors,
     }
 
@@ -678,6 +694,21 @@ def _tripwires(cur: dict, diff: list[dict], civs: dict[Any, dict]) -> list[dict]
                 {"kind": kind, "msg": f"no {what} is being researched", "x": None, "y": None}
             )
 
+    # A session fires inside end_turn, so votes must be queued before it.
+    wc = cur.get("wc") or {}
+    wc_turns = wc.get("turns")
+    if isinstance(wc_turns, int) and (wc.get("in_session") or 0 <= wc_turns <= 1):
+        when = "in 1 turn" if wc_turns == 1 and not wc.get("in_session") else "fires this turn"
+        wires.append(
+            {
+                "kind": "WC_SOON",
+                "msg": f"World Congress {when}: queue votes with queue_wc_votes "
+                f"BEFORE end_turn (favor {wc.get('favor')})",
+                "x": None,
+                "y": None,
+            }
+        )
+
     # Nuclear plants age toward accidents; recommissioning resets the age.
     recommissioning = {
         c.get("city_id") % 65536
@@ -804,6 +835,7 @@ def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None)
         "end_turn_events": events,
         "map": cur.get("map") or parse_map([]),
         "reactors": cur.get("reactors") or [],
+        "wc": cur.get("wc"),
         "tripwires": _tripwires(cur, diff, civs),
         "hot_zones": _hot_zones(cur, civs),
         "notifications": cur.get("notifications") or [],
@@ -823,6 +855,17 @@ def _f(v: Any, nd: int = 0) -> str:
         return f"{float(v):.{nd}f}"
     except (TypeError, ValueError):
         return str(v)
+
+
+def _wc_note(wc: dict | None) -> str:
+    n = (wc or {}).get("turns")
+    if not isinstance(n, int) or isinstance(n, bool):
+        return ""
+    if (wc or {}).get("in_session") or n == 0:
+        return " | WC this turn"
+    if 0 < n <= 5:
+        return f" | WC in {n} turn{'s' if n != 1 else ''}"
+    return ""
 
 
 def render(report: dict) -> str:
@@ -846,6 +889,7 @@ def render(report: dict) -> str:
             if (ov.get("era_turns_left") or 0) > 0
             else ""
         )
+        + _wc_note(report.get("wc"))
     )
 
     reactors = report.get("reactors") or []
