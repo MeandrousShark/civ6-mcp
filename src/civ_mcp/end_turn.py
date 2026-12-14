@@ -11,6 +11,8 @@ from civ_mcp import lua as lq
 from civ_mcp.connection import LuaError
 from civ_mcp.game_lifecycle import cleanup_old_autosaves, save_game
 from civ_mcp.game_state import log_diplomacy_view_close
+from civ_mcp.nukes import banner_lines, classify, event_line
+from civ_mcp.nukes import valid as nuke_watch_valid
 
 if TYPE_CHECKING:
     from civ_mcp.game_state import GameState
@@ -785,13 +787,15 @@ async def execute_end_turn(gs: GameState) -> str:
         gs._last_game_over = gameover
         vtype = gameover.victory_type.replace("VICTORY_", "").replace("_", " ").title()
         if gameover.is_defeat:
-            return (
+            return await _game_over_result(
+                gs,
                 f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                f"The game has ended. No further actions are possible."
+                f"The game has ended. No further actions are possible.",
             )
         else:
-            return (
-                f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended."
+            return await _game_over_result(
+                gs,
+                f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended.",
             )
 
     # Record turn number at entry so we can detect external advancement
@@ -1384,6 +1388,8 @@ async def execute_end_turn(gs: GameState) -> str:
         except Exception:
             log.debug("Pre-turn snapshot failed", exc_info=True)
             snap_before = gs._last_snapshot
+    # Last good fallout scan; the post-turn scan is compared against it.
+    nuke_base = getattr(gs, "_nuke_baseline", None)
 
     # Pre-turn threat scan (for fog-of-war direction tracking)
     threats_before: list[lq.ThreatInfo] = []
@@ -1528,15 +1534,21 @@ async def execute_end_turn(gs: GameState) -> str:
                         .title()
                     )
                     if gameover.is_defeat:
-                        return (
-                            f"GAME OVER — DEFEAT. {gameover.winner_leader} "
-                            f"of {gameover.winner_name} won a {vtype} victory. "
-                            f"The game has ended. No further actions are possible."
+                        return await _game_over_result(
+                            gs,
+                            (
+                                f"GAME OVER — DEFEAT. {gameover.winner_leader} "
+                                f"of {gameover.winner_name} won a {vtype} victory. "
+                                f"The game has ended. No further actions are possible."
+                            ),
                         )
                     else:
-                        return (
-                            f"GAME OVER — VICTORY! You won a {vtype} victory! "
-                            f"The game has ended."
+                        return await _game_over_result(
+                            gs,
+                            (
+                                f"GAME OVER — VICTORY! You won a {vtype} victory! "
+                                f"The game has ended."
+                            ),
                         )
             # Early diplomacy probe — ONE InGame query after ~45s of silence.
             # The CRITICAL constraint (Games 1-5) was about REPEATED InGame
@@ -1628,14 +1640,20 @@ async def execute_end_turn(gs: GameState) -> str:
                 gameover.victory_type.replace("VICTORY_", "").replace("_", " ").title()
             )
             if gameover.is_defeat:
-                return (
-                    f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                    f"The game has ended. No further actions are possible."
+                return await _game_over_result(
+                    gs,
+                    (
+                        f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
+                        f"The game has ended. No further actions are possible."
+                    ),
                 )
             else:
-                return (
-                    f"GAME OVER — VICTORY! You won a {vtype} victory! "
-                    f"The game has ended."
+                return await _game_over_result(
+                    gs,
+                    (
+                        f"GAME OVER — VICTORY! You won a {vtype} victory! "
+                        f"The game has ended."
+                    ),
                 )
 
         # Provide specific blocker info instead of generic message
@@ -1674,12 +1692,15 @@ async def execute_end_turn(gs: GameState) -> str:
                     .title()
                 )
                 if gameover.is_defeat:
-                    return (
-                        f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                        f"The game has ended. No further actions are possible."
+                    return await _game_over_result(
+                        gs,
+                        (
+                            f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
+                            f"The game has ended. No further actions are possible."
+                        ),
                     )
                 else:
-                    return f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended."
+                    return await _game_over_result(gs, f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended.")
             return f"End turn blocked (turn {turn_after or turn_before}): {'; '.join(details)}"
         # No blockers, no diplomacy, no game over — true AI turn hang.
         # Return structured HANG: prefix so server.py can auto-recover.
@@ -1733,15 +1754,21 @@ async def execute_end_turn(gs: GameState) -> str:
         gs._last_game_over = gameover
         vtype = gameover.victory_type.replace("VICTORY_", "").replace("_", " ").title()
         if gameover.is_defeat:
-            return (
-                f"Turn {turn_before} -> {turn_after}\n"
-                f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                f"The game has ended. No further actions are possible."
+            return await _game_over_result(
+                gs,
+                (
+                    f"Turn {turn_before} -> {turn_after}\n"
+                    f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
+                    f"The game has ended. No further actions are possible."
+                ),
             )
         else:
-            return (
-                f"Turn {turn_before} -> {turn_after}\n"
-                f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended."
+            return await _game_over_result(
+                gs,
+                (
+                    f"Turn {turn_before} -> {turn_after}\n"
+                    f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended."
+                ),
             )
 
     # Take post-turn snapshot and diff
@@ -1780,6 +1807,13 @@ async def execute_end_turn(gs: GameState) -> str:
         notifications = lq.parse_notifications_response(notif_lines)
     except Exception:
         log.debug("Notification query failed", exc_info=True)
+
+    banner, blast_events = _nuke_report(
+        nuke_base,
+        getattr(snap_after, "nukes", None),
+        [(n.type_name, n.x, n.y) for n in notifications],
+    )
+    events.extend(blast_events)
 
     # Check for pending trade deals (AI may propose during their turn)
     try:
@@ -1915,7 +1949,7 @@ async def execute_end_turn(gs: GameState) -> str:
         log.debug("Save scumming check failed", exc_info=True)
 
     events.sort(key=lambda e: e.priority)
-    return gs._build_turn_report(
+    report = gs._build_turn_report(
         turn_before,
         turn_after,
         events,
@@ -1923,3 +1957,62 @@ async def execute_end_turn(gs: GameState) -> str:
         stockpiles=snap_after.stockpiles if snap_after else None,
         score=game_score,
     )
+    return f"{banner}\n\n{report}" if banner else report
+
+
+def _nuke_report(
+    base: dict | None,
+    fresh: dict | None,
+    notifications: list | None = None,
+) -> tuple[str, list[lq.TurnEvent]]:
+    """(siren banner or '', events) for a fresh scan vs the last good one.
+
+    ``fresh`` must be this call's own scan (None when it failed); a failed
+    scan yields no nuke events, only a quiet note.
+    """
+    try:
+        if not nuke_watch_valid(fresh):
+            if nuke_watch_valid(base):
+                return "", [
+                    lq.TurnEvent(
+                        priority=3,
+                        category="city",
+                        message="Nuke watch unavailable this turn (fallout scan failed)",
+                    )
+                ]
+            return "", []
+        blasts = classify(base, fresh, notifications)
+        events = [
+            lq.TurnEvent(
+                priority=1 if b["class"] == "accident" else 3,
+                category="city",
+                message=("REACTOR ACCIDENT: " if b["class"] == "accident" else "FALLOUT: ")
+                + event_line(b),
+            )
+            for b in blasts
+            if b["class"] != "nuke"
+        ]
+        return "\n".join(banner_lines(blasts, fresh)), events
+    except Exception:
+        log.warning("Nuke detection failed", exc_info=True)
+        return "", []
+
+
+async def _game_over_result(gs: GameState, text: str) -> str:
+    """Game-over text with a best-effort fresh scan, siren banner first."""
+    base = getattr(gs, "_nuke_baseline", None)
+    try:
+        snap_after = await gs._take_snapshot()
+        gs._last_snapshot = snap_after
+    except Exception:
+        log.debug("Game-over snapshot failed", exc_info=True)
+        return text
+    notes: list = []
+    try:
+        notes = [(n.type_name, n.x, n.y) for n in await gs.get_notifications()]
+    except Exception:
+        log.debug("Game-over notification read failed", exc_info=True)
+    banner, events = _nuke_report(base, getattr(snap_after, "nukes", None), notes)
+    out = f"{banner}\n\n{text}" if banner else text
+    extra = [e.message for e in events if e.priority == 1]
+    return out + ("\n" + "\n".join(extra) if extra else "")

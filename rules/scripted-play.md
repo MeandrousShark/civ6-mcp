@@ -48,6 +48,13 @@ call. Otherwise script it.**
 - Tripwires (`ENEMY_NEAR_CITY`, `NEW_WAR`, `CITY_LOST`, `CITY_DAMAGED`,
   `WOUNDED_EXPOSED`, `LOYALTY_RISK`) flip their area to individual calls.
   Scripts skip anything inside the snapshot's `hot_zones`.
+- Empire-wide tripwires get handled before the routine script: `NUKE_USED`
+  (printed first as a banner: stop and re-plan, check our cities and every
+  civ's nuke stock), `REACTOR_ACCIDENT` (fallout next to a nuclear plant
+  with no nuke launched: move units and builders off it, check our
+  reactors' age), `UNPOWERED` (fix power before a powered project like
+  the Terrestrial Laser), `AMENITY_SHORT` (trade or build for amenities),
+  `SPY_SLOT_OPEN` (build or buy a spy).
 
 ## Writing scripts
 

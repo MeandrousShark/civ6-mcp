@@ -22,6 +22,7 @@ from mcp.types import ToolAnnotations
 
 from civ_mcp import game_launcher, heartbeat
 from civ_mcp.game_over_watchdog import GameOverWatchdog
+from civ_mcp import lua as lq
 from civ_mcp import narrate as nr
 from civ_mcp.version import VERSION
 from civ_mcp.connection import GameConnection, LuaError
@@ -34,6 +35,7 @@ from civ_mcp.diary import (
 from civ_mcp.game_state import GameState
 from civ_mcp.logger import GameLogger
 from civ_mcp.map_capture import MapCapture
+from civ_mcp.nukes import narrate_watch
 from civ_mcp.spatial import SpatialTracker
 from civ_mcp.spectator import CameraController, PopupWatcher
 from civ_mcp.telemetry import (
@@ -768,12 +770,13 @@ async def get_spies(ctx: Context) -> str:
 
     Note: offensive missions only become available once the spy has physically
     arrived in the target city. Use spy_action with action='travel' first.
+    The header shows spies vs spy capacity (N/M) and flags open slots.
     """
     gs = _get_game(ctx)
 
     async def _run():
-        spies = await gs.get_spies()
-        return nr.narrate_spies(spies)
+        spies, capacity = await gs.get_spies_with_capacity()
+        return nr.narrate_spies(spies, capacity)
 
     return await _logged(ctx, "get_spies", {}, _run)
 
@@ -833,12 +836,21 @@ async def get_cities(ctx: Context) -> str:
 
     Each city shows its id (needed for production commands).
     Cities losing loyalty show warnings with flip timers.
+    Also shows amenities have/need, project progress, and power have/need
+    with sources for cities that need power (plus coal/oil/uranium stock when
+    a city is short).
     """
     gs = _get_game(ctx)
 
     async def _run():
         cities, distances = await gs.get_cities()
-        return nr.narrate_cities(cities, distances)
+        fuel = None
+        if any(lq.power_shortfall(c) > 0 for c in cities):
+            try:
+                fuel = await gs.get_fuel_stock()
+            except Exception:
+                fuel = None
+        return nr.narrate_cities(cities, distances, fuel)
 
     return await _logged(ctx, "get_cities", {}, _run)
 
@@ -1030,15 +1042,21 @@ async def get_diplomacy(ctx: Context) -> str:
     Shows diplomatic state (Friendly/Neutral/Unfriendly), relationship modifiers
     with scores and reasons, grievances, delegations/embassies, and available
     diplomatic actions you can take. Also shows visible enemy city details
-    (name, population, loyalty, walls).
+    (name, population, loyalty, walls), each met civ's nuclear stock and
+    which met civs are at war with each other.
     """
     gs = _get_game(ctx)
-    return await _logged(
-        ctx,
-        "get_diplomacy",
-        {},
-        lambda: _narrate(gs.get_diplomacy, nr.narrate_diplomacy),
-    )
+
+    async def _run():
+        text = nr.narrate_diplomacy(await gs.get_diplomacy())
+        try:
+            extra = narrate_watch(await gs.get_nuke_watch())
+        except Exception:
+            log.debug("Nuke watch query failed", exc_info=True)
+            extra = ""
+        return f"{text}\n\n{extra}" if extra else text
+
+    return await _logged(ctx, "get_diplomacy", {}, _run)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1733,7 +1751,7 @@ async def unit_action(
 
     Args:
         unit_id: The unit's composite ID (from get_units output)
-        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion
+        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, project_production (alias sacrifice_charges), teleport, spread_religion
         target_x: Target X coordinate (required for move/attack/trade_route/teleport)
         target_y: Target Y coordinate (required for move/attack/trade_route/teleport)
         improvement: Improvement type for builders (required for improve), e.g.
@@ -1748,7 +1766,10 @@ async def unit_action(
     For repair: repairs a pillaged improvement on the builder's current tile. No improvement name needed.
     For remove_improvement: demolishes an intact improvement on the builder's current tile (e.g. to replace a farm with a mine). Costs one charge.
     For activate: activates a Great Person on their matching district.
-    For sacrifice_charges: Royal Society builder sacrifice — spends ALL builder charges to boost a district project (2% of cost per charge). Builder must be on the district tile.
+    For project_production (alias sacrifice_charges): Royal Society dump. Spends ALL
+        the builder's charges to add production to the project of the city that
+        owns the district the builder stands on. Once per city per turn. Reports
+        project progress before/after and charges left.
     For spread_religion: spreads religion at current tile. Missionaries/Apostles only.
     For build_route: builds road/railroad on current tile. Military Engineers only. No charges used; costs 1 Iron + 1 Coal per railroad tile.
     For fortify/skip/found_city/automate/heal/alert/sleep/delete: no target needed.
@@ -1810,8 +1831,8 @@ async def unit_action(
                 return await gs.make_trade_route(unit_index, target_x, target_y)
             case "activate":
                 return await gs.activate_great_person(unit_index)
-            case "sacrifice_charges":
-                return await gs.sacrifice_builder_charges(unit_index)
+            case "project_production" | "sacrifice_charges":
+                return await gs.project_production(unit_index)
             case "spread_religion":
                 return await gs.spread_religion(unit_index)
             case "teleport":
@@ -1819,7 +1840,7 @@ async def unit_action(
                     return "Error: teleport requires target_x and target_y of the destination city"
                 return await gs.teleport_to_city(unit_index, target_x, target_y)
             case _:
-                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion"
+                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, project_production (alias sacrifice_charges), teleport, spread_religion"
 
     result = await _logged(ctx, "unit_action", params, _run)
     if (
@@ -2350,6 +2371,9 @@ async def end_turn(
                         f"GAME OVER — VICTORY! You won a {vtype} victory! "
                         f"The game has ended."
                     )
+                from civ_mcp.end_turn import _game_over_result
+
+                result = await _game_over_result(gs, result)
         except Exception:
             log.debug("HANG game-over recheck failed", exc_info=True)
 

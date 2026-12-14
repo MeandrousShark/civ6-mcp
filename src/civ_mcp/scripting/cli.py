@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from civ_mcp.nukes import NUKE_BANNER
 from civ_mcp.scripting import paths
 from civ_mcp.scripting.client import Civ
 from civ_mcp.scripting.errors import Abort, DaemonError, RailsRefused
@@ -168,7 +169,9 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     if args.json:
         print(_dump(civ.snapshot()))
     else:
-        print(civ.snapshot_text())
+        text = civ.snapshot_text()
+        # Terminal bell for a nuclear strike, like the game's siren.
+        print(("\a" if NUKE_BANNER in text else "") + text)
     return 0
 
 

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from civ_mcp import lua as lq
 from civ_mcp.connection import GameConnection
 from civ_mcp.run_id import safe_filename_part
+from civ_mcp.nukes import valid as nuke_watch_valid
 from civ_mcp.narrate import (
     narrate_combat_estimate,
     narrate_move_discoveries,
@@ -37,6 +38,7 @@ class GameState:
         self.conn = connection
         self.spatial: SpatialTracker | None = None
         self._last_snapshot: lq.TurnSnapshot | None = None
+        self._nuke_baseline: dict | None = None  # last valid fallout scan
         self._game_identity: tuple[str, int] | None = None  # (civ_type, seed)
         self._diary_written_turn: int | None = (
             None  # guard against double-write per turn
@@ -90,6 +92,7 @@ class GameState:
                 if self._game_identity is not None and new_id != self._game_identity:
                     log.info("Game changed: %s → %s", self._game_identity, new_id)
                     self._last_snapshot = None
+                    self._nuke_baseline = None
                     self._diary_written_turn = None
                     self._last_game_over = None
                     self._save_load_history = []
@@ -157,8 +160,14 @@ class GameState:
         return lq.parse_builder_tasks(lines)
 
     async def get_spies(self) -> list[lq.SpyInfo]:
+        return (await self.get_spies_with_capacity())[0]
+
+    async def get_spies_with_capacity(
+        self,
+    ) -> tuple[list[lq.SpyInfo], tuple[int, int] | None]:
+        """Spies plus (spy count, capacity); capacity is None if unreadable."""
         lines = await self.conn.execute_write(lq.build_get_spies_query())
-        return lq.parse_spies_response(lines)
+        return lq.parse_spies_response(lines), lq.parse_spy_capacity(lines)
 
     async def spy_travel(self, unit_index: int, target_x: int, target_y: int) -> str:
         lua = lq.build_spy_travel(unit_index, target_x, target_y)
@@ -224,7 +233,24 @@ class GameState:
 
     async def get_cities(self) -> tuple[list[lq.CityInfo], list[str]]:
         lines = await self.conn.execute_write(lq.build_cities_query())
-        return lq.parse_cities_response(lines)
+        cities, distances = lq.parse_cities_response(lines)
+        try:
+            status = lq.parse_city_status(
+                await self.conn.execute_write(lq.build_city_status_query())
+            )
+            lq.apply_city_status(cities, status)
+        except Exception:
+            log.debug("City status query failed", exc_info=True)
+        return cities, distances
+
+    async def get_nuke_watch(self) -> dict:
+        """WMD stock, wars between met civs and fallout tiles (see nukes.py)."""
+        return lq.parse_nuke_watch(await self.conn.execute_write(lq.build_nuke_watch_query()))
+
+    async def get_fuel_stock(self) -> dict[str, int]:
+        """Coal, oil and uranium in stock."""
+        lines = await self.conn.execute_write(lq.build_stockpile_query())
+        return lq.fuel_stock(lq.parse_stockpile_response(lines))
 
     async def get_map_area(
         self, center_x: int, center_y: int, radius: int = 2
@@ -674,10 +700,65 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
-    async def sacrifice_builder_charges(self, unit_index: int) -> str:
-        lua = lq.build_sacrifice_builder_charges(unit_index)
-        lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+    async def project_production(self, unit_index: int) -> str:
+        """Royal Society dump: all builder charges into the city's project.
+
+        The readback is pinned to the city and project captured before the
+        command, so a project that completes or leaves the queue is still read.
+        """
+        result = _action_result(
+            await self.conn.execute_write(lq.build_project_production(unit_index))
+        )
+        sent = lq.parse_project_production_sent(result)
+        if sent is None:
+            return result
+        head = f"{sent['city']} {sent['project']}: {sent['progress']}/{sent['cost']}"
+        readback = lq.build_project_production_readback(
+            unit_index, sent["city_id"], sent["index"], sent["hash"]
+        )
+        now = None
+        error = ""
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            try:
+                now = lq.parse_project_production_now(await self.conn.execute_write(readback))
+            except Exception as e:  # noqa: BLE001 - the command already went out
+                error = f"{type(e).__name__}: {e}"
+                now = None
+                continue
+            if (
+                now is not None
+                and now["progress"] >= 0
+                and (now["charges"] < 0 or now["charges"] < sent["charges"])
+                and (now["progress"] > sent["progress"] or not now["current"])
+            ):
+                break
+        if now is None or now["progress"] < 0:
+            why = error or ("no reply" if now is None else "build queue unreadable")
+            return (
+                f"PROJECT_PRODUCTION_SENT|{head}, {sent['charges']} charges; "
+                f"command sent but readback failed ({why}). Check get_cities before retrying."
+            )
+        ch = now["charges"]
+        spent = ch < 0 or ch < sent["charges"]  # -1: unit gone, all charges spent
+        left = "all charges spent (unit used up)" if ch <= 0 else f"{ch} charge{'s' if ch != 1 else ''} left"
+        gained = now["progress"] - sent["progress"]
+        cost = now["cost"] if now["cost"] > 0 else sent["cost"]
+        if gained > 0 and spent:
+            return f"PROJECT_PRODUCTION|{head} -> {now['progress']}/{cost} (+{gained}), {left}"
+        if not now["current"] and spent:
+            return (
+                f"PROJECT_PRODUCTION|{head} -> {sent['project']} finished (left the queue), "
+                f"{left}"
+            )
+        what = (
+            "progress rose but no charges were spent" if gained > 0
+            else "no progress on that project"
+        )
+        return (
+            f"PROJECT_PRODUCTION_UNCONFIRMED|{head}, {what} after the request "
+            f"({left}); check again before retrying"
+        )
 
     async def build_route(self, unit_index: int) -> str:
         lua = lq.build_build_route(unit_index)
@@ -1761,6 +1842,17 @@ class GameState:
             log.debug("Stockpile query failed", exc_info=True)
             stockpiles = []
 
+        nukes = None
+        try:
+            nukes = await self.get_nuke_watch()
+        except Exception:
+            log.debug("Nuke watch query failed", exc_info=True)
+        if nuke_watch_valid(nukes):
+            self._nuke_baseline = nukes
+        else:
+            # A failed scan is never current data nor a baseline.
+            nukes = None
+
         return lq.TurnSnapshot(
             turn=overview.turn,
             units={u.unit_id: u for u in units},
@@ -1782,6 +1874,7 @@ class GameState:
             current_research=overview.current_research,
             current_civic=overview.current_civic,
             stockpiles=stockpiles,
+            nukes=nukes,
         )
 
     @staticmethod

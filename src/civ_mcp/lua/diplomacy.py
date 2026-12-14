@@ -1447,3 +1447,187 @@ def parse_pending_deals_response(lines: list[str]) -> list[PendingDeal]:
                 else:
                     deals[pid].items_from_them.append(item)
     return list(deals.values())
+
+
+def build_nuke_watch_query() -> str:
+    """InGame: WMD stock per major, wars between met civs, fallout tiles.
+
+    Prints NWME|me, NWMAP|w|h|wrap, NWWMD|kind|radius|duration,
+    NWCIV|pid|met|nuclear|thermo|name (-1 = unknown), NWWAR|i|j,
+    NWREV|hex bitmap of revealed plots (plot index order, 4 per hex digit),
+    NWFALL|x|y|owner|turns (revealed plots only) and NWDONE when the fallout
+    scan finished (NWFALLERR|msg if it failed), and NWPLANT|owner|x|y for every
+    revealed Nuclear Power Plant (kept so a baseline remembers plants a
+    meltdown destroys). When any fallout exists it also prints
+    NWCITY|owner|x|y|city|owner_name for every city.
+    Sources: WMD counts TopPanel.lua, fallout PlotToolTip.lua, revealed check
+    MinimapPanel.lua (PlayersVisibility[me]:IsRevealed(plotIndex)) and
+    CityBannerManager.lua (IsRevealed(x, y)), IsAtWarWith EspionageOverview.lua,
+    DistrictReplaces TechAndCivicUnlockables.lua, HasBuilding
+    WorldBuilderPlayerEditor.lua.
+    """
+    return (
+        """
+local me = Game.GetLocalPlayer()
+local pDiplo = Players[me]:GetDiplomacy()
+local nukeIdx, thermoIdx = -1, -1
+pcall(function()
+    for w in GameInfo.WMDs() do
+        local kind = nil
+        if w.WeaponType == "WMD_NUCLEAR_DEVICE" then nukeIdx = w.Index; kind = "nuclear"
+        elseif w.WeaponType == "WMD_THERMONUCLEAR_DEVICE" then thermoIdx = w.Index; kind = "thermo" end
+        if kind then print("NWWMD|" .. kind .. "|" .. (w.BlastRadius or -1) .. "|" .. (w.FalloutDuration or -1)) end
+    end
+end)
+local function civName(i)
+    local ok, s = pcall(function()
+        return Locale.Lookup(PlayerConfigurations[i]:GetCivilizationShortDescription())
+    end)
+    if ok and s then return (tostring(s):gsub("|", "/")) end
+    return "Player " .. i
+end
+print("NWME|" .. me)
+pcall(function()
+    local gw, gh = Map.GetGridSize()
+    local okW, wrap = pcall(function() return Map.IsWrapX() end)
+    if not okW or wrap == nil then wrap = true end
+    print("NWMAP|" .. gw .. "|" .. gh .. "|" .. (wrap and 1 or 0))
+end)
+local majors = {}
+for i = 0, 62 do
+    local p = Players[i]
+    if p and p:IsMajor() and p:IsAlive() then
+        local met = (i == me) or pDiplo:HasMet(i)
+        local n, t = -1, -1
+        pcall(function() if nukeIdx >= 0 then n = p:GetWMDs():GetWeaponCount(nukeIdx) end end)
+        pcall(function() if thermoIdx >= 0 then t = p:GetWMDs():GetWeaponCount(thermoIdx) end end)
+        majors[#majors + 1] = {i, met}
+        print("NWCIV|" .. i .. "|" .. (met and 1 or 0) .. "|" .. n .. "|" .. t .. "|" .. civName(i))
+    end
+end
+for a = 1, #majors do
+    for b = a + 1, #majors do
+        if majors[a][2] and majors[b][2] then
+            local i, j = majors[a][1], majors[b][1]
+            local ok, w = pcall(function()
+                return Players[i]:GetDiplomacy():IsAtWarWith(j) or Players[j]:GetDiplomacy():IsAtWarWith(i)
+            end)
+            if ok and w then print("NWWAR|" .. i .. "|" .. j) end
+        end
+    end
+end
+local anyFallout = false
+local vis = PlayersVisibility[me]
+local okScan, scanErr = pcall(function()
+    local fm = Game.GetFalloutManager()
+    local hex, nib, nb = {}, 0, 0
+    local rows = {}
+    for idx = 0, Map.GetPlotCount() - 1 do
+        local rev = vis:IsRevealed(idx)
+        nib = nib * 2 + (rev and 1 or 0)
+        nb = nb + 1
+        if nb == 4 then hex[#hex + 1] = string.format("%x", nib); nib, nb = 0, 0 end
+        if fm ~= nil and rev then
+            local turns = fm:GetFalloutTurnsRemaining(idx)
+            if turns and turns > 0 then
+                local plot = Map.GetPlotByIndex(idx)
+                rows[#rows + 1] = "NWFALL|" .. plot:GetX() .. "|" .. plot:GetY() .. "|" .. plot:GetOwner() .. "|" .. turns
+            end
+        end
+    end
+    if nb > 0 then hex[#hex + 1] = string.format("%x", math.floor(nib * 2 ^ (4 - nb))) end
+    print("NWREV|" .. table.concat(hex))
+    for _, r in ipairs(rows) do print(r) end
+    anyFallout = #rows > 0
+end)
+if okScan then print("NWDONE") else print("NWFALLERR|" .. tostring(scanErr):gsub("|", "/")) end
+do
+    local plant = GameInfo.Buildings["BUILDING_POWER_PLANT"]
+    local iz = {}
+    pcall(function()
+        iz[GameInfo.Districts["DISTRICT_INDUSTRIAL_ZONE"].Index] = true
+        for row in GameInfo.DistrictReplaces() do
+            if row.ReplacesDistrictType == "DISTRICT_INDUSTRIAL_ZONE" then
+                iz[GameInfo.Districts[row.CivUniqueDistrictType].Index] = true
+            end
+        end
+    end)
+    for i = 0, 63 do
+        local p = Players[i]
+        if p and p:IsAlive() then
+            pcall(function()
+                for _, c in p:GetCities():Members() do
+                    if anyFallout then
+                        local cn = Locale.Lookup(c:GetName()):gsub("|", "/")
+                        print("NWCITY|" .. i .. "|" .. c:GetX() .. "|" .. c:GetY() .. "|" .. cn .. "|" .. civName(i))
+                    end
+                    local has = false
+                    pcall(function() has = plant ~= nil and c:GetBuildings():HasBuilding(plant.Index) end)
+                    if has then
+                        local px, py = c:GetX(), c:GetY()
+                        pcall(function()
+                            for _, d in c:GetDistricts():Members() do
+                                if iz[d:GetType()] then px, py = d:GetX(), d:GetY() end
+                            end
+                        end)
+                        if vis:IsRevealed(px, py) then print("NWPLANT|" .. i .. "|" .. px .. "|" .. py) end
+                    end
+                end
+            end)
+        end
+    end
+end
+print("{SENTINEL}")
+"""
+    ).replace("{SENTINEL}", SENTINEL)
+
+
+def parse_nuke_watch(lines: list[str]) -> dict:
+    """NW* lines -> JSON-safe dict. ``ok`` is False unless the fallout scan
+    finished cleanly; such a result must not become a baseline."""
+    out: dict = {
+        "ok": False, "me": None, "map": None, "wmd": {}, "civs": [], "wars": [],
+        "revealed": None, "fallout": [], "cities": [], "plants": [],
+    }
+    done = failed = False
+    for line in lines:
+        p = line.split("|")
+        try:
+            if p[0] == "NWME" and len(p) >= 2:
+                out["me"] = int(p[1])
+            elif p[0] == "NWMAP" and len(p) >= 4:
+                out["map"] = {"w": int(p[1]), "h": int(p[2]), "wrap_x": p[3] != "0"}
+            elif p[0] == "NWWMD" and len(p) >= 4:
+                out["wmd"][p[1]] = {"radius": int(p[2]), "duration": int(p[3])}
+            elif p[0] == "NWCIV" and len(p) >= 6:
+                out["civs"].append(
+                    {
+                        "player_id": int(p[1]),
+                        "met": p[2] == "1",
+                        "nuclear": int(p[3]),
+                        "thermo": int(p[4]),
+                        "name": "|".join(p[5:]),
+                    }
+                )
+            elif p[0] == "NWWAR" and len(p) >= 3:
+                out["wars"].append([int(p[1]), int(p[2])])
+            elif p[0] == "NWREV" and len(p) >= 2:
+                out["revealed"] = p[1]
+            elif p[0] == "NWFALL" and len(p) >= 5:
+                out["fallout"].append([int(p[1]), int(p[2]), int(p[3]), int(p[4])])
+            elif p[0] == "NWCITY" and len(p) >= 6:
+                out["cities"].append([int(p[1]), int(p[2]), int(p[3]), p[4], p[5]])
+            elif p[0] == "NWPLANT" and len(p) >= 4:
+                out["plants"].append([int(p[1]), int(p[2]), int(p[3])])
+            elif p[0] == "NWDONE":
+                done = True
+            elif p[0] == "NWFALLERR":
+                failed = True
+                out["error"] = "|".join(p[1:])
+        except ValueError:
+            failed = True
+    out["ok"] = (
+        done and not failed and out["me"] is not None and out["revealed"] is not None
+        and out["map"] is not None
+    )
+    return out

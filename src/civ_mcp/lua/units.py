@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from civ_mcp.lua._helpers import (
     _LUA_RES_VISIBLE,
     SENTINEL,
+    UNSUPPORTED_PREFIX,
     _bail,
     _bail_lua,
     _lua_get_unit,
@@ -1371,103 +1372,143 @@ print("{SENTINEL}")
 """
 
 
-def build_sacrifice_builder_charges(unit_index: int) -> str:
-    """Sacrifice builder charges to boost a district project (Royal Society).
+# UNITCOMMAND_PROJECT_PRODUCTION hash; UnitPanel.lua uses the command row hash
+# as the UnitCommandTypes value.
+_LUA_PROJECT_CMD = (
+    "local cmdHash = UnitCommandTypes.PROJECT_PRODUCTION or "
+    '(GameInfo.UnitCommands["UNITCOMMAND_PROJECT_PRODUCTION"] or {}).Hash'
+)
 
-    Requires the Royal Society (BUILDING_GOV_SCIENCE) to be built.
-    Builder must be on the district tile where a project is actively building.
-    Consumes ALL remaining charges. Once per city per turn.
-    Each charge adds 2% of the project's production cost.
+
+def build_project_production(unit_index: int) -> str:
+    """InGame: spend the builder's charges on the project of the district's city.
+
+    Royal Society dump (LOC_BUILDING_GOV_SCIENCE_DESCRIPTION: all charges,
+    once per turn per city): the builder stands on a district whose city is
+    building a project. CanStartCommand(u, cmd, nil, true) / RequestCommand(u,
+    cmd) as in UnitPanel.lua. Prints OK:SENT|city_id|city|project|progress|
+    cost|charges; the caller reads the result back.
     """
     return f"""
 {_lua_get_unit(unit_index)}
-local entry = GameInfo.Units[unit:GetType()]
-if not entry or entry.UnitType ~= "UNIT_BUILDER" then {_bail("ERR:NOT_A_BUILDER|Unit is not a builder")} end
+{_LUA_PROJECT_CMD}
+if cmdHash == nil then {_bail(UNSUPPORTED_PREFIX + "Builder project production (Royal Society) is not in this ruleset")} end
 local ux, uy = unit:GetX(), unit:GetY()
 local charges = unit:GetBuildCharges()
-if charges <= 0 then {_bail("ERR:NO_CHARGES|Builder has no charges remaining")} end
+if charges <= 0 then {_bail("ERR:NO_CHARGES|Unit has no build charges")} end
 if unit:GetMovesRemaining() <= 0 then {_bail("ERR:NO_MOVES|Builder has no moves remaining this turn")} end
--- Verify Royal Society exists
-local hasRS = false
-local rsIdx = GameInfo.Buildings["BUILDING_GOV_SCIENCE"] and GameInfo.Buildings["BUILDING_GOV_SCIENCE"].Index
-if rsIdx then
-    for _, city in Players[me]:GetCities():Members() do
-        if city:GetBuildings():HasBuilding(rsIdx) then hasRS = true; break end
-    end
-end
-if not hasRS then {_bail("ERR:NO_ROYAL_SOCIETY|Royal Society (Tier 3 government building) required")} end
--- Check builder is on a district tile
 local plot = Map.GetPlot(ux, uy)
-local distType = plot:GetDistrictType()
+local distType = plot and plot:GetDistrictType() or -1
 if distType < 0 then
-    {_bail_lua('"ERR:NOT_ON_DISTRICT|Builder at (" .. ux .. "," .. uy .. ") is not on a district tile. Move to the district with an active project."')}
+    {_bail_lua('"ERR:NOT_ON_DISTRICT|Builder at (" .. ux .. "," .. uy .. ") is not on a district tile; move it onto a district of the city building the project"')}
 end
-local dInfo = GameInfo.Districts[distType]
-local dName = dInfo and dInfo.DistrictType or "UNKNOWN"
--- Find the city owning this plot and check for active project
-local cityOwner = nil
-for _, city in Players[me]:GetCities():Members() do
-    for _, d in city:GetDistricts():Members() do
-        if d:GetX() == ux and d:GetY() == uy then cityOwner = city; break end
+local city = nil
+for _, c in Players[me]:GetCities():Members() do
+    for _, d in c:GetDistricts():Members() do
+        if d:GetX() == ux and d:GetY() == uy then city = c; break end
     end
-    if cityOwner then break end
+    if city then break end
 end
-if not cityOwner then {_bail("ERR:NO_CITY|Could not find city owning this district")} end
-local bq = cityOwner:GetBuildQueue()
-local producing = "nothing"
-local okProd, currentHash = pcall(function() return bq:GetCurrentProductionTypeHash() end)
-if okProd and currentHash then
-    for proj in GameInfo.Projects() do
-        if proj.Hash == currentHash then producing = proj.ProjectType; break end
-    end
+if city == nil then {_bail_lua('"ERR:NOT_OUR_DISTRICT|The district at (" .. ux .. "," .. uy .. ") is not one of our cities"')} end
+local cname = Locale.Lookup(city:GetName()):gsub("|", "/")
+local bq = city:GetBuildQueue()
+local row, hash = nil, 0
+pcall(function()
+    hash = bq:GetCurrentProductionTypeHash()
+    if hash and hash ~= 0 then row = GameInfo.Projects[hash] end
+end)
+if row == nil then
+    {_bail_lua('"ERR:NO_PROJECT|" .. cname .. " is not building a project; queue one first"')}
 end
-if producing == "nothing" then
-    {_bail_lua('"ERR:NO_PROJECT|" .. Locale.Lookup(cityOwner:GetName()) .. " is not building a project. Queue a project first."')}
-end
--- Execute the command
-local cmdRow = GameInfo.UnitCommands["UNITCOMMAND_PROJECT_PRODUCTION"]
-if not cmdRow then {_bail("ERR:CMD_NOT_FOUND|UNITCOMMAND_PROJECT_PRODUCTION not in game database")} end
-local cmdHash = cmdRow.Hash
-local can, failTable = UnitManager.CanStartCommand(unit, cmdHash, nil, true)
+local prog = math.floor(bq:GetProjectProgress(row.Index) or 0)
+local cost = math.floor(bq:GetProjectCost(row.Index) or 0)
+local can, res = UnitManager.CanStartCommand(unit, cmdHash, nil, true)
 if not can then
     local reasons = {{}}
-    if failTable then
-        for _, v in pairs(failTable) do
+    if type(res) == "table" then
+        for _, v in pairs(res) do
             if type(v) == "table" then
-                for _, s in pairs(v) do
-                    if type(s) == "string" and s ~= "" then table.insert(reasons, s) end
+                for _, m in pairs(v) do
+                    if type(m) == "string" and m ~= "" then reasons[#reasons + 1] = Locale.Lookup(m) end
                 end
+            elseif type(v) == "string" and v ~= "" then
+                reasons[#reasons + 1] = Locale.Lookup(v)
             end
         end
     end
-    local reasonStr = #reasons > 0 and table.concat(reasons, "; ") or "unknown"
-    {_bail_lua('"ERR:CANNOT_SACRIFICE|" .. reasonStr .. ". Builder at (" .. ux .. "," .. uy .. ") on " .. dName .. " with " .. charges .. " charges, city building " .. producing')}
+    local why = #reasons > 0 and table.concat(reasons, "; ") or "the game refused it"
+    {_bail_lua('"ERR:CANNOT_DUMP|" .. why .. ". " .. cname .. " is building " .. row.ProjectType .. " (" .. prog .. "/" .. cost .. "). Usual causes: no Royal Society, or a builder already dumped its charges in " .. cname .. " this turn (once per city per turn)"')}
 end
--- Try with coordinate params first
-local tParams = {{}}
-tParams[UnitCommandTypes.PARAM_X] = ux
-tParams[UnitCommandTypes.PARAM_Y] = uy
-UnitManager.RequestCommand(unit, cmdHash, tParams)
--- Verify charges were consumed
-local newCharges = unit:GetBuildCharges()
-if newCharges == charges then
-    -- Fallback: try with empty params
-    UnitManager.RequestCommand(unit, cmdHash, {{}})
-    newCharges = unit:GetBuildCharges()
-end
-if newCharges == charges then
-    -- Second fallback: try RequestCommandImmediate
-    pcall(function() UnitManager.RequestCommandImmediate(unit, cmdHash, tParams) end)
-    newCharges = unit:GetBuildCharges()
-end
-if newCharges < charges then
-    local consumed = charges - newCharges
-    print("OK:SACRIFICED|" .. consumed .. " charges consumed for " .. producing .. " in " .. Locale.Lookup(cityOwner:GetName()) .. " at (" .. ux .. "," .. uy .. ") on " .. dName)
-else
-    print("WARN:SACRIFICE_UNCERTAIN|Command sent but charges unchanged (" .. charges .. "). Builder at (" .. ux .. "," .. uy .. ") on " .. dName .. ", city building " .. producing .. ". Ensure builder is on the exact district tile where the project's district is located.")
-end
+UnitManager.RequestCommand(unit, cmdHash)
+print("OK:SENT|" .. city:GetID() .. "|" .. cname .. "|" .. row.ProjectType .. "|" .. prog .. "|" .. cost .. "|" .. charges .. "|" .. row.Index .. "|" .. hash)
 print("{SENTINEL}")
 """
+
+
+def build_project_production_readback(
+    unit_index: int, city_id: int, project_index: int, project_hash: int
+) -> str:
+    """InGame: NOW|progress|cost|still_current|charges for the pinned project.
+
+    Progress is read by project index even if it left the head of the queue;
+    still_current is 1 when the city still builds that hash. progress is -1
+    when the queue is unreadable; charges is -1 when the unit is gone (all
+    charges spent).
+    """
+    return f"""
+local me = Game.GetLocalPlayer()
+local city = CityManager.GetCity(me, {int(city_id)} % 65536)
+local prog, cost, cur = -1, -1, 0
+if city then
+    local ok = pcall(function()
+        local bq = city:GetBuildQueue()
+        prog = math.floor(bq:GetProjectProgress({int(project_index)}) or 0)
+        cost = math.floor(bq:GetProjectCost({int(project_index)}) or 0)
+        if bq:GetCurrentProductionTypeHash() == {int(project_hash)} then cur = 1 end
+    end)
+    if not ok then prog, cost, cur = -1, -1, 0 end
+end
+local unit = UnitManager.GetUnit(me, {int(unit_index)})
+local charges = unit and unit:GetBuildCharges() or -1
+print("NOW|" .. prog .. "|" .. cost .. "|" .. cur .. "|" .. charges)
+print("{SENTINEL}")
+"""
+
+
+def parse_project_production_sent(text: str) -> dict | None:
+    """'SENT|cid|city|project|prog|cost|charges|index|hash' -> dict, None if malformed."""
+    p = text.split("|")
+    if len(p) < 9 or p[0] != "SENT":
+        return None
+    try:
+        return {
+            "city_id": int(p[1]),
+            "city": p[2],
+            "project": p[3],
+            "progress": int(p[4]),
+            "cost": int(p[5]),
+            "charges": int(p[6]),
+            "index": int(p[7]),
+            "hash": int(p[8]),
+        }
+    except ValueError:
+        return None
+
+
+def parse_project_production_now(lines: list[str]) -> dict | None:
+    for line in lines:
+        p = line.split("|")
+        if p[0] == "NOW" and len(p) >= 5:
+            try:
+                return {
+                    "progress": int(p[1]),
+                    "cost": int(p[2]),
+                    "current": p[3] == "1",
+                    "charges": int(p[4]),
+                }
+            except ValueError:
+                return None
+    return None
 
 
 def build_build_route(unit_index: int) -> str:

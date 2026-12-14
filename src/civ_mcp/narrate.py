@@ -113,10 +113,19 @@ def narrate_overview(ov: lq.GameOverview) -> str:
 _RANK_NAMES = {1: "Recruit", 2: "Agent", 3: "Special Agent", 4: "Senior Agent"}
 
 
-def narrate_spies(spies: list[lq.SpyInfo]) -> str:
+def narrate_spies(
+    spies: list[lq.SpyInfo], capacity: tuple[int, int] | None = None
+) -> str:
+    cap_line = ""
+    if capacity is not None:
+        n, cap = capacity
+        cap_line = f"{n}/{cap} spies"
+        if n < cap:
+            cap_line += f" ({cap - n} slot{'s' if cap - n != 1 else ''} open: build or buy a spy)"
     if not spies:
-        return "No spies available yet."
-    lines = [f"Spies ({len(spies)}):"]
+        return cap_line + "\nNo spy units on the map." if cap_line else "No spies available yet."
+    lines = [cap_line] if cap_line else []
+    lines.append(f"Spies ({len(spies)}):")
     for s in spies:
         rank_name = _RANK_NAMES.get(s.rank, f"Rank {s.rank}")
         loc = f"({s.x},{s.y})"
@@ -337,7 +346,9 @@ def _append_builder_list(lines: list[str], builders: list[lq.BuilderInfo]) -> No
 
 
 def narrate_cities(
-    cities: list[lq.CityInfo], distances: list[str] | None = None
+    cities: list[lq.CityInfo],
+    distances: list[str] | None = None,
+    fuel: dict[str, int] | None = None,
 ) -> str:
     if not cities:
         return "No cities."
@@ -349,8 +360,16 @@ def narrate_cities(
             else "nothing"
         )
         prod_str = f"Building: {building}"
+        if c.project_progress is not None and c.project_cost:
+            prod_str += f" {c.project_progress}/{c.project_cost}"
         if building != "nothing" and c.production_turns_left > 0:
             prod_str += f" ({c.production_turns_left} turns)"
+        if c.amenities_have is not None and c.amenities_need is not None:
+            amen_str = f"Amenities {c.amenities_have}/{c.amenities_need}"
+            if c.amenities_have < c.amenities_need:
+                amen_str += " SHORT"
+        else:
+            amen_str = f"Amenities {c.amenities:+d}"
         defense = ""
         if c.wall_max_hp > 0:
             defense = (
@@ -390,7 +409,7 @@ def narrate_cities(
             f"  {c.name} (pop {c.population}) at ({c.x},{c.y}) — "
             f"Food {c.food:.0f} Prod {c.production:.0f} Gold {c.gold:.0f} "
             f"Sci {c.science:.0f} Cul {c.culture:.0f} | "
-            f"Housing {c.housing:.0f} Amenities {c.amenities} | "
+            f"Housing {c.housing:.0f} {amen_str} | "
             f"Growth: {growth_str} | {prod_str}{defense}{loyalty_str} "
             f"[id:{c.city_id}]"
         )
@@ -411,6 +430,21 @@ def narrate_cities(
             lines.append(
                 "    !! QUEUE EMPTY (stale entry cleared) — set new production with set_city_production"
             )
+        if c.power_required > 0:
+            short = lq.power_shortfall(c)
+            tag = f"UNPOWERED (short {short:g})" if short > 0 else "powered"
+            src = f" from {', '.join(c.power_sources)}" if c.power_sources else ""
+            need = f"; needs: {', '.join(c.power_needs)}" if c.power_needs else ""
+            fuel_s = f" | fuel: {lq.format_fuel(fuel)}" if short > 0 and fuel else ""
+            lines.append(
+                f"    {'!! ' if short > 0 else ''}Power {c.power_have:g}/{c.power_required:g} "
+                f"{tag}{src}{need}{fuel_s}"
+            )
+            if short > 0 and c.currently_building in lq.POWERED_PROJECTS:
+                lines.append(
+                    f"    !! {c.currently_building} needs full power: an unpowered "
+                    "city adds no light years"
+                )
         for t in c.attack_targets:
             lines.append(f"    >> CAN ATTACK: {t}")
         if c.districts:
@@ -502,6 +536,9 @@ def narrate_city_production(options: list[lq.ProductionOption]) -> str:
     repairs = [o for o in options if o.is_repair]
 
     def _fmt(o: lq.ProductionOption) -> str:
+        if o.progress is not None:
+            t = f", {o.turns} turns" if o.turns > 0 else ""
+            return f"  {o.item_name} [BUILDING NOW: {o.progress}/{o.cost}{t}]"
         t = f", {o.turns} turns" if o.turns > 0 else ""
         buy = f", buy: {o.gold_cost}g" if o.gold_cost > 0 else ""
         tag = " [REPAIR]" if o.is_repair else ""
@@ -511,6 +548,12 @@ def narrate_city_production(options: list[lq.ProductionOption]) -> str:
         return f"  {o.item_name}{tag}{coords} (cost {o.cost}{t}{buy})"
 
     lines = []
+    for o in projects:
+        if o.progress is not None:
+            lines.append(
+                "Current project: "
+                + lq.project_progress_text(o.item_name, o.progress, o.cost, o.turns)
+            )
     if units:
         lines.append("Units:")
         for o in units:

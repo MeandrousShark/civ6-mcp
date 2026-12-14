@@ -422,6 +422,9 @@ class Dispatcher:
                 if isinstance(pre, dict) and pre.get("turn") is not None:
                     return game_id, int(pre["turn"])
             snap = await self._snap().capture(self.gs)
+            if isinstance(snap, dict) and "nukes" in snap and snap["nukes"] is None:
+                # A failed fallout scan never replaces the last good baseline.
+                self._snap().keep_nuke_baseline(snap, store.load_pre_end_turn(game_id))
             store.save_pre_end_turn(game_id, snap)
             turn = snap.get("turn") if isinstance(snap, dict) else None
             if turn is None:

@@ -6,6 +6,8 @@ An MCP server connecting to a live Civilization VI game via FireTuner. You can r
 
 `end_turn` now runs **empire warnings** automatically — alerts for loyalty crises, idle trade routes, gold deficits, resource caps, scoreboard position, and military imbalance. These compensate for the most common blind spots, but don't replace periodic deep checks (victory progress, religion spread, diplomacy).
 
+If a nuke landed since the last turn, the `end_turn` result opens with a `☢️☢️☢️ NUCLEAR STRIKE ☢️☢️☢️` banner naming the attacker candidates, the target and every met civ's nuke stock. Only fallout we can see counts. Fallout within 2 tiles of a nuclear plant (now or last turn) or at an accident notification is a `REACTOR ACCIDENT` event, even if someone's stock dropped. Otherwise the banner needs a met civ's matching WMD stock to drop, or fallout inside our borders; other new fallout is a quiet `FALLOUT` note. If the fallout scan fails, that turn has no nuke events, only a "nuke watch unavailable" note.
+
 ## Play Rules
 
 Read these before playing; they carry the strategy, the scripted-play flow and the lessons from past games. Claude Code imports them below; agents that don't follow `@` imports (Codex, Gemini and others) must open all three files before the first turn:
@@ -199,6 +201,7 @@ Mods can change these (e.g. a modded unique unit); `get_units` shows live stats.
 | `teleport` | Move idle trader | Traders only; target_x/y of city |
 | `activate` | Use Great Person | Must be on completed matching district |
 | `spread_religion` | Spread religion | Missionaries/Apostles |
+| `project_production` | Royal Society dump | Alias `sacrifice_charges`. Builder on a district of a city building a project; spends all its charges, once per city per turn; reports progress and charges before/after |
 
 Common improvements: `IMPROVEMENT_FARM`, `IMPROVEMENT_MINE`, `IMPROVEMENT_QUARRY`, `IMPROVEMENT_PLANTATION`, `IMPROVEMENT_PASTURE`, `IMPROVEMENT_CAMP`, `IMPROVEMENT_FISHING_BOATS`, `IMPROVEMENT_LUMBER_MILL`
 
@@ -207,6 +210,8 @@ Feature removal: Forest, jungle, and marsh tiles block most improvements (e.g. F
 Builders repair tile improvements. Pillaged **district buildings** (Workshop, Arena, etc.) are repaired via `set_city_production`.
 
 `get_cities` shows unimproved resource tiles and pillaged improvements/districts per city — use this to prioritize builder work without needing to scan `get_map_area` manually.
+
+`get_cities` also shows amenities have/need, project progress (`364/402`), and power have/need with sources (plus coal/oil/uranium stock when a city is unpowered). `get_city_production` marks the project being built with its progress.
 
 Citizens: `get_citizen_audit(city_id=None)` shows per-city focus, food surplus and the worst worked vs best free tiles (flags SWAP). `lock_tile(city_id, x, y, lock=True)` locks a citizen on a tile (`lock=False` unlocks). `set_city_focus(city_id, "food,production")` takes a comma list.
 
@@ -246,9 +251,10 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 - `get_trade_options(other_player_id)` — see what a civ has available to trade (gold, resources, favor, cities, agreements)
 - `get_pending_trades` — check incoming trade offers; `respond_to_trade(player_id, accept)` to accept/reject
 - Check `get_diplomacy` for defensive pacts before declaring war
+- `get_diplomacy` also lists each met civ's nuclear/thermonuclear stock and which met civs are at war with each other
 - `get_diplomacy` shows leader agendas — historical agendas are always visible; random agendas require Secret diplomatic visibility (spy in their capital or alliance). Use agendas to predict AI behavior and avoid relationship penalties.
 
-**Espionage:** `get_spies` → `spy_action(spy_id, action, ...)`. Actions: `travel` to a city first, then run operations (steal tech, neutralize governors, etc.). Offensive missions only work after the spy arrives.
+**Espionage:** `get_spies` (header shows spies vs capacity, `N/M`) → `spy_action(spy_id, action, ...)`. Actions: `travel` to a city first, then run operations (steal tech, neutralize governors, etc.). Offensive missions only work after the spy arrives.
 
 **City-states:** `get_city_states` → `send_envoy`. Suzerainty = +1 favor/turn. Types: Scientific/Industrial/Trade/Cultural/Religious/Militaristic. Envoy bonuses and allocation rules are in `rules/deity-playbook.md`.
 

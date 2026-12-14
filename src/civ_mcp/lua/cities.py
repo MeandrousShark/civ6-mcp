@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from civ_mcp.lua._helpers import (
     _ITEM_PARAM_MAP,
     _ITEM_TABLE_MAP,
@@ -48,7 +50,8 @@ for i, c in Players[me]:GetCities():Members() do
     local g = c:GetGrowth()
     local amNeed = 0
     pcall(function() amNeed = g:GetAmenitiesNeeded() end)
-    local amTotal = amNeed + g:GetAmenities()
+    -- Amenity surplus (have - need), as CitySupport.lua AmenitiesNetAmount
+    local amTotal = g:GetAmenities() - amNeed
     -- City defense info
     local defStr, garHP, garMax, wallHP, wallMax = 0, 0, 0, 0, 0
     local ccIdx = GameInfo.Districts["DISTRICT_CITY_CENTER"].Index
@@ -373,6 +376,14 @@ for proj in GameInfo.Projects() do
         print("PROJECT|" .. proj.ProjectType .. "|" .. adjCost .. "|" .. t .. "|-1")
     end
 end
+-- Progress on the project being built now (WorldRankings.lua pattern)
+pcall(function()
+    local h = bq:GetCurrentProductionTypeHash()
+    local row = (h and h ~= 0) and GameInfo.Projects[h] or nil
+    if row then
+        print("CURPROJ|" .. row.ProjectType .. "|" .. math.floor(bq:GetProjectProgress(row.Index) or 0) .. "|" .. math.floor(bq:GetProjectCost(row.Index) or 0) .. "|" .. bq:GetTurnsLeft())
+    end
+end)
 -- Pillaged districts/buildings that can be repaired via production queue
 print("REPAIRS:")
 local pBuildings = pCity:GetBuildings()
@@ -1046,6 +1057,201 @@ def reactor_risk_message(name: str, age: int, threshold: int) -> str:
     )
 
 
+# Projects whose payoff needs a fully powered city. Terrestrial Laser's light
+# years modifier has SubjectRequirementSetId CITY_IS_POWERED
+# (Expansion2_Projects.xml).
+POWERED_PROJECTS = frozenset({"PROJECT_TERRESTRIAL_LASER"})
+
+# Strategic resources that fuel power plants.
+FUEL_RESOURCES = ("COAL", "OIL", "URANIUM")
+
+
+def build_city_status_query() -> str:
+    """InGame: amenities, current project progress and power for each city.
+
+    Prints CITYSTAT|id|amen_have|amen_need|project|progress|cost|
+    full|required|have|free_sources|required_sources. -1 / empty when a call
+    is missing. Calls follow CitySupport.lua (amenities), WorldRankings.lua
+    (project progress) and CityPanelPower.lua (power).
+    """
+    return f"""
+local me = Game.GetLocalPlayer()
+local function clean(s) return (tostring(s):gsub("[|;:]", "/")) end
+local function num(v) return string.format("%.1f", tonumber(v) or 0) end
+local function srcs(t)
+    local out = {{}}
+    if type(t) ~= "table" then return "" end
+    for _, inner in ipairs(t) do
+        if type(inner) == "table" then
+            local k, v = next(inner)
+            if k ~= nil then
+                local okL, nm = pcall(function() return Locale.Lookup(k) end)
+                out[#out + 1] = clean(okL and nm or k) .. ":" .. num(v)
+            end
+        end
+    end
+    return table.concat(out, ";")
+end
+for _, c in Players[me]:GetCities():Members() do
+    local amH, amN = -1, -1
+    pcall(function()
+        local g = c:GetGrowth()
+        amH = g:GetAmenities()
+        amN = g:GetAmenitiesNeeded()
+    end)
+    local pType, pProg, pCost = "", -1, -1
+    pcall(function()
+        local bq = c:GetBuildQueue()
+        local h = bq:GetCurrentProductionTypeHash()
+        local row = (h and h ~= 0) and GameInfo.Projects[h] or nil
+        if row then
+            pType = row.ProjectType
+            pProg = math.floor(bq:GetProjectProgress(row.Index) or 0)
+            pCost = math.floor(bq:GetProjectCost(row.Index) or 0)
+        end
+    end)
+    local pw = "1|0.0|0.0||"
+    pcall(function()
+        local cp = c:GetPower()
+        if cp == nil then return end
+        local full = cp:IsFullyPowered()
+        local byProject = false
+        pcall(function() byProject = cp:IsFullyPoweredByActiveProject() end)
+        local free = tonumber(cp:GetFreePower()) or 0
+        local temp = 0
+        pcall(function() temp = tonumber(cp:GetTemporaryPower()) or 0 end)
+        if byProject then
+            -- CityPanelPower.lua shows supplied = required here
+            full = true
+            free, temp = tonumber(cp:GetRequiredPower()) or 0, 0
+        end
+        local have = {{}}
+        local okS, freeS = pcall(function() return srcs(cp:GetFreePowerSources()) end)
+        local okT, tempS = pcall(function() return srcs(cp:GetTemporaryPowerSources()) end)
+        if okS and freeS ~= "" then have[#have + 1] = freeS end
+        if okT and tempS ~= "" then have[#have + 1] = tempS end
+        local okR, reqS = pcall(function() return srcs(cp:GetRequiredPowerSources()) end)
+        pw = (full and 1 or 0) .. "|" .. num(cp:GetRequiredPower()) .. "|" .. num(free + temp)
+            .. "|" .. table.concat(have, ";") .. "|" .. (okR and reqS or "")
+    end)
+    print("CITYSTAT|" .. c:GetID() .. "|" .. amH .. "|" .. amN .. "|" .. pType .. "|" .. pProg .. "|" .. pCost .. "|" .. pw)
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_city_status(lines: list[str]) -> dict[int, dict]:
+    """CITYSTAT lines -> {city_id: fields}.
+
+    Each number is parsed on its own: a missing, negative or non-finite value
+    becomes None (power: its default) without dropping the rest of the row.
+    """
+
+    def num(v: str) -> float | None:
+        try:
+            n = float(v)
+        except ValueError:
+            return None
+        return n if math.isfinite(n) else None
+
+    def opt(v: str) -> int | None:
+        n = num(v)
+        return None if n is None or n < 0 else int(n)
+
+    out: dict[int, dict] = {}
+    for line in lines:
+        if not line.startswith("CITYSTAT|"):
+            continue
+        p = line.split("|")
+        if len(p) < 12:
+            continue
+        try:
+            cid = int(p[1])
+        except ValueError:
+            continue
+        req, have = num(p[8]), num(p[9])
+        out[cid] = {
+            "amenities_have": opt(p[2]),
+            "amenities_need": opt(p[3]),
+            "project": p[4],
+            "project_progress": opt(p[5]) if p[4] else None,
+            "project_cost": opt(p[6]) if p[4] else None,
+            "power_full": p[7] != "0",
+            "power_required": req if req is not None else 0.0,
+            "power_have": have if have is not None else 0.0,
+            "power_sources": [x for x in p[10].split(";") if x],
+            "power_needs": [x for x in p[11].split(";") if x],
+        }
+        if req is None:
+            out[cid]["power_full"] = True  # unreadable: don't claim a shortfall
+    return out
+
+
+def apply_city_status(cities: list[CityInfo], status: dict[int, dict]) -> None:
+    """Copy parse_city_status fields onto matching CityInfo rows."""
+    for c in cities:
+        st = status.get(c.city_id)
+        if not st:
+            continue
+        c.amenities_have = st["amenities_have"]
+        c.amenities_need = st["amenities_need"]
+        # The build queue name wins; the status row only adds the numbers.
+        if st["project"] and st["project"] == c.currently_building:
+            c.project_progress = st["project_progress"]
+            c.project_cost = st["project_cost"]
+        c.power_full = st["power_full"]
+        c.power_required = st["power_required"]
+        c.power_have = st["power_have"]
+        c.power_sources = st["power_sources"]
+        c.power_needs = st["power_needs"]
+
+
+def power_shortfall(c) -> float:
+    """Power missing in a city (0 when it needs none or is fully powered)."""
+    req = float(_attr(c, "power_required", 0) or 0)
+    if req <= 0 or _attr(c, "power_full", True):
+        return 0.0
+    return max(0.0, req - float(_attr(c, "power_have", 0) or 0))
+
+
+def amenity_shortfall(c) -> int:
+    """Amenities below need (0 when unknown or met)."""
+    have, need = _attr(c, "amenities_have"), _attr(c, "amenities_need")
+    if have is None or need is None:
+        return 0
+    return max(0, int(need) - int(have))
+
+
+def _attr(obj, key: str, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def fuel_stock(stockpiles) -> dict[str, int]:
+    """Coal/oil/uranium amounts from parse_stockpile_response rows."""
+    out: dict[str, int] = {}
+    for s in stockpiles or []:
+        name = str(_attr(s, "name", "")).upper()
+        if name in FUEL_RESOURCES:
+            out[name] = int(_attr(s, "amount", 0) or 0)
+    return out
+
+
+def format_fuel(fuel: dict[str, int] | None) -> str:
+    if not fuel:
+        return ""
+    return ", ".join(f"{n.title()} {fuel[n]}" for n in FUEL_RESOURCES if n in fuel)
+
+
+def project_progress_text(name: str, progress, cost, turns) -> str:
+    """'PROJECT_X 364/402 1t' (falls back to 'PROJECT_X 1t')."""
+    t = f" {turns}t" if isinstance(turns, int) and turns > 0 else ""
+    if isinstance(progress, int) and isinstance(cost, int) and cost > 0:
+        return f"{name} {progress}/{cost}{t}"
+    return f"{name}{t}"
+
+
 def parse_cities_response(lines: list[str]) -> tuple[list[CityInfo], list[str]]:
     """Returns (cities, distance_lines) where distance_lines are 'A|B|N' strings."""
     cities = []
@@ -1142,7 +1348,11 @@ def parse_cities_response(lines: list[str]) -> tuple[list[CityInfo], list[str]]:
 def parse_city_production_response(lines: list[str]) -> list[ProductionOption]:
     """Parse available production options from build_city_production_query query."""
     options = []
+    current: list[str] | None = None
     for line in lines:
+        if line.startswith("CURPROJ|"):
+            current = line.split("|")
+            continue
         if line.startswith(
             ("UNITS:", "BUILDINGS:", "DISTRICTS:", "PROJECTS:", "REPAIRS:")
         ):
@@ -1168,4 +1378,19 @@ def parse_city_production_response(lines: list[str]) -> list[ProductionOption]:
                     repair_y=repair_y,
                 )
             )
+    if current is not None and len(current) >= 5:
+        try:
+            name, prog, cost, turns = current[1], int(current[2]), int(current[3]), int(current[4])
+        except ValueError:
+            return options
+        match = next(
+            (o for o in options if o.category == "PROJECT" and o.item_name == name), None
+        )
+        if match is None:
+            match = ProductionOption(category="PROJECT", item_name=name, cost=cost, turns=turns)
+            options.append(match)
+        match.progress = prog
+        match.turns = turns  # the build queue's own estimate wins
+        if cost > 0:
+            match.cost = cost
     return options

@@ -48,6 +48,63 @@ _LUA_FIND_DISTRICT_TILE = (
 _RANK_NAMES = {1: "Recruit", 2: "Agent", 3: "Special Agent", 4: "Senior Agent"}
 
 
+# Spy count and capacity the way EspionageOverview.lua counts them: spy units,
+# spies travelling off map and our spies held captive.
+# Prints SPYCAP|count|cap|complete.
+_LUA_SPY_COUNT = """
+pcall(function()
+    local pMe = Players[me]
+    local dip = pMe:GetDiplomacy()
+    local cap = dip:GetSpyCapacity()
+    local n = 0
+    for _, u in pMe:GetUnits():Members() do
+        local row = GameInfo.Units[u:GetType()]
+        if row and (row.Spy or row.UnitType == "UNIT_SPY") then n = n + 1 end
+    end
+    local okOff = pcall(function()
+        for i = 0, dip:GetNumSpiesOffMap() - 1 do
+            local info = dip:GetNthOffMapSpy(me, i)
+            if info and info.ReturnTurn ~= -1 then n = n + 1 end
+        end
+    end)
+    local okCap = pcall(function()
+        for _, p in ipairs(Game.GetPlayers()) do
+            local d = p:GetDiplomacy()
+            for i = 0, d:GetNumSpiesCaptured() - 1 do
+                local info = d:GetNthCapturedSpy(p:GetID(), i)
+                if info and info.OwningPlayer == me then n = n + 1 end
+            end
+        end
+    end)
+    -- Last field 0: the count may be missing travelling or captured spies.
+    print("SPYCAP|" .. n .. "|" .. cap .. "|" .. ((okOff and okCap) and 1 or 0))
+end)
+"""
+
+
+def build_spy_capacity_query() -> str:
+    """InGame: SPYCAP|count|capacity only (cheap, for the snapshot)."""
+    return f"""
+local me = Game.GetLocalPlayer()
+{_LUA_SPY_COUNT}
+print("{SENTINEL}")
+"""
+
+
+def parse_spy_capacity(lines: list[str]) -> tuple[int, int] | None:
+    """SPYCAP line -> (spies, capacity); None when missing or incomplete."""
+    for line in lines:
+        p = line.split("|")
+        if p[0] == "SPYCAP" and len(p) >= 4:
+            if p[3] != "1":
+                return None  # a lookup failed: the count is unknown
+            try:
+                return int(p[1]), int(p[2])
+            except ValueError:
+                return None
+    return None
+
+
 def build_get_spies_query() -> str:
     """InGame context: list all spy units with rank, position, city, and available ops."""
     # Build the op table literal for Lua (key=name, value=hash)
@@ -129,6 +186,7 @@ for i, u in Players[me]:GetUnits():Members() do
         end
     end
 end
+{_LUA_SPY_COUNT}
 print("{sentinel}")
 """
 

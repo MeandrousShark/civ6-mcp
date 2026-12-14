@@ -26,6 +26,16 @@ from civ_mcp.lua._helpers import (  # noqa: F401
     raise_if_unsupported,
 )
 from civ_mcp.lua.cities import (  # noqa: F401
+    FUEL_RESOURCES,
+    POWERED_PROJECTS,
+    amenity_shortfall,
+    apply_city_status,
+    build_city_status_query,
+    format_fuel,
+    fuel_stock,
+    parse_city_status,
+    power_shortfall,
+    project_progress_text,
     build_cities_query,
     build_city_attack,
     build_city_production_query,
@@ -74,6 +84,7 @@ from civ_mcp.lua.diplomacy import (  # noqa: F401
     build_diplomacy_respond,
     build_diplomacy_session_query,
     build_form_alliance,
+    build_nuke_watch_query,
     build_pending_deals_query,
     build_propose_peace,
     build_propose_trade,
@@ -85,6 +96,7 @@ from civ_mcp.lua.diplomacy import (  # noqa: F401
     parse_deal_options_response,
     parse_diplomacy_response,
     parse_diplomacy_sessions,
+    parse_nuke_watch,
     parse_pending_deals_response,
     parse_test_trade_response,
 )
@@ -99,6 +111,8 @@ from civ_mcp.lua.economy import (  # noqa: F401
 )
 from civ_mcp.lua.espionage import (  # noqa: F401
     build_get_spies_query,
+    build_spy_capacity_query,
+    parse_spy_capacity,
     build_spy_escape_route,
     build_spy_mission,
     build_spy_travel,
@@ -340,7 +354,10 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_remove_feature,
     build_remove_improvement,
     build_repair_improvement,
-    build_sacrifice_builder_charges,
+    build_project_production,
+    build_project_production_readback,
+    parse_project_production_now,
+    parse_project_production_sent,
     build_skip_remaining_units,
     build_skip_unit,
     build_sleep_unit,

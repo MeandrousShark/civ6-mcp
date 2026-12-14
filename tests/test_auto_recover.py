@@ -241,6 +241,31 @@ class TestEndTurnHang:
         assert result.startswith("GAME OVER — DEFEAT")
         assert harness.calls == []
 
+    def test_hang_game_over_still_takes_snapshot_and_sirens(self, harness):
+        def watch(fallout, nukes):
+            return {
+                "ok": True, "me": 0, "map": {"w": 10, "h": 8, "wrap_x": False},
+                "wmd": {}, "revealed": "f" * 20, "wars": [], "plants": [],
+                "civs": [{"player_id": 1, "met": True, "nuclear": nukes, "thermo": 0,
+                          "name": "Japan"}],
+                "fallout": fallout, "cities": [[1, 5, 5, "Kyoto", "Japan"]],
+            }
+
+        harness.game.end_turn.return_value = self.HANG
+        harness.game.check_game_over.return_value = SimpleNamespace(
+            victory_type="VICTORY_SCIENCE", is_defeat=True, winner_leader="Leader",
+            winner_name="Civ", player_alive=True,
+        )
+        harness.game._nuke_baseline = watch([], 1)
+        harness.game._take_snapshot = AsyncMock(
+            return_value=SimpleNamespace(nukes=watch([[5, 5, 1, 10]], 0))
+        )
+        harness.game.get_notifications = AsyncMock(return_value=[])
+        harness.ctx.request_context.lifespan_context.logger.log_game_over = AsyncMock()
+        result = self.end_turn(harness)
+        assert result.startswith("☢️☢️☢️ NUCLEAR STRIKE ☢️☢️☢️\nJapan nuked Kyoto")
+        assert "GAME OVER — DEFEAT" in result
+
     def test_opt_in_restarts_and_retries(self, harness):
         harness.enable()
         (harness.tmp / "0_MCP_0057.Civ6Save").touch()

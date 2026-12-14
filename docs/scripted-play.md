@@ -120,7 +120,7 @@ Active only inside `civ run` (and `civ orders`):
 
 ## Snapshot and tripwires
 
-`civ snapshot` makes about 8 Lua round-trips. Distances come from the game's
+`civ snapshot` makes about 15 Lua round-trips (one more for fuel stock when a city is unpowered). Distances come from the game's
 `Map.GetPlotDistance`, not Python math, since the map is an offset hex grid.
 The same call reads the map size and east-west wrap into `report["map"]`, which
 the Python fallback distance checks use.
@@ -132,7 +132,34 @@ the Python fallback distance checks use.
   blocked and retried, the diff can span two turns; `report["diff_since_turn"]`
   says which turn it starts from.
 - **Tripwires:** `ENEMY_NEAR_CITY`, `NEW_WAR`, `CITY_LOST`, `CITY_DAMAGED`,
-  `LOYALTY_RISK`, `WOUNDED_EXPOSED`. Printed first.
+  `LOYALTY_RISK`, `WOUNDED_EXPOSED`, plus `UNPOWERED` (city short of power,
+  with fuel stock; flags a Terrestrial Laser that won't add light years),
+  `AMENITY_SHORT` (3+ cities below amenity need) and `SPY_SLOT_OPEN`.
+  Printed first.
+- **Nuclear strikes:** only fallout on plots we have revealed is read. A tile
+  is new when its fallout turns went up since the stored snapshot and we could
+  see it then (or it was just revealed at a full WMD fallout duration). New
+  tiles are clustered into blasts; fallout turns above the nuclear duration
+  mean thermonuclear, and a wide nuclear-length blast is labeled "2 or more
+  nuclear"; touching nuclear and thermonuclear fallout split into two blasts.
+  Each blast is then classed, accident evidence first:
+  - `REACTOR_ACCIDENT` (below) wins whenever there is accident evidence.
+  - `NUKE_USED` (siren) when a met civ's nuclear or thermonuclear stock
+    dropped (compared per kind; unreadable counts never implicate anyone), or
+    when it landed in our borders. It prints as a `☢️☢️☢️ NUCLEAR STRIKE ☢️☢️☢️` banner above
+    everything, says so when we were hit, lists every met civ's stock (0 and
+    unknown included), and the text-mode `civ snapshot` rings the terminal bell.
+  - `REACTOR_ACCIDENT` tripwire (no siren) when a revealed Nuclear Power Plant
+    is within 2 tiles of the blast center, now or in the baseline (a meltdown
+    can destroy it), or a nuclear accident notification is up.
+  - `FALLOUT_UNEXPLAINED` diff note for anything else.
+
+  A failed fallout scan is never stored as the baseline (the previous good one
+  is kept) and never compared: that look gets only a quiet `NUKE_WATCH` note. A `Nukes in stock | Wars` line follows the era line when anyone
+  holds nukes or met civs are at war.
+- **Diff notes:** `AMENITY_JUMP` when 3+ more cities fall below amenity need
+  than last turn (a war cancelling luxury trades does this), counting only
+  cities whose amenities were readable last time. `FALLOUT_UNEXPLAINED` (above).
 - **Hot zones:** radius 2 around hostile units, radius 3 around damaged cities.
   Standing orders skip builder tasks and marches inside them. If the exact Lua
   check fails, the hot-zone test falls back to a box test that over-reports.

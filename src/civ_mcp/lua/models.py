@@ -256,7 +256,7 @@ class CityInfo:
     culture: float
     faith: float
     housing: float
-    amenities: int
+    amenities: int  # surplus: have - need (negative = short)
     turns_to_grow: int
     food_surplus: float = 0.0
     food_stored: float = 0.0
@@ -284,6 +284,16 @@ class CityInfo:
     buildings: list[str] = field(
         default_factory=list
     )  # completed buildings (BUILDING_ prefix stripped)
+    # From build_city_status_query; None when the status query didn't run.
+    amenities_have: int | None = None
+    amenities_need: int | None = None
+    project_progress: int | None = None
+    project_cost: int | None = None
+    power_required: float = 0.0
+    power_have: float = 0.0
+    power_full: bool = True
+    power_sources: list[str] = field(default_factory=list)  # e.g. ["Coal Power Plant:4"]
+    power_needs: list[str] = field(default_factory=list)  # e.g. ["Factory:2"]
 
 
 @dataclass
@@ -296,6 +306,7 @@ class ProductionOption:
     is_repair: bool = False  # True if repairing a pillaged district/building
     repair_x: int | None = None  # district repair X coordinate
     repair_y: int | None = None  # district repair Y coordinate
+    progress: int | None = None  # set on the project the city is building now
 
 
 @dataclass
@@ -499,6 +510,7 @@ class TurnSnapshot:
     current_research: str
     current_civic: str
     stockpiles: list[ResourceStockpile] = field(default_factory=list)
+    nukes: dict | None = None  # parse_nuke_watch result, None if unread
 
 
 @dataclass

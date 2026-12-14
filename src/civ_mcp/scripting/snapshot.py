@@ -18,8 +18,23 @@ from pathlib import Path
 from typing import Any
 
 from civ_mcp.lua._helpers import SENTINEL
-from civ_mcp.lua.cities import build_reactor_query, parse_reactors, reactor_at_risk, reactor_risk_message
+from civ_mcp.lua.cities import (
+    POWERED_PROJECTS,
+    amenity_shortfall,
+    build_reactor_query,
+    format_fuel,
+    fuel_stock,
+    parse_reactors,
+    power_shortfall,
+    project_progress_text,
+    reactor_at_risk,
+    reactor_risk_message,
+)
+from civ_mcp.lua.diplomacy import build_nuke_watch_query, parse_nuke_watch
+from civ_mcp.lua.espionage import build_spy_capacity_query, parse_spy_capacity
+from civ_mcp.lua.map import build_stockpile_query, parse_stockpile_response
 from civ_mcp.lua.victory import SPACE_PROJECT_LABELS
+from civ_mcp.nukes import banner_lines, classify, event_line, valid, wmd_war_line
 from civ_mcp.space_race import fetch_space_race
 
 log = logging.getLogger(__name__)
@@ -43,6 +58,11 @@ THREAT_ZONE_R = 2
 CITY_ZONE_R = 3
 # Only distance pairs at or under this are kept.
 MAX_PAIR_DIST = 6
+
+# AMENITY_SHORT fires when at least this many cities are below need.
+AMENITY_SHORT_CITIES = 3
+# A rise of this many short cities since last turn is a diff note.
+AMENITY_JUMP = 3
 
 BARBARIAN_ID = 63
 # A stored snapshot or end_turn text up to this many turns old still counts.
@@ -240,6 +260,33 @@ async def capture(gs: Any) -> dict:
     except Exception as e:
         errors.append(f"world_congress: {e}")
 
+    city_rows = [_jsonable(c) for c in cities]
+    fuel: dict[str, int] = {}
+    if any(power_shortfall(c) > 0 for c in city_rows):
+        try:
+            fuel = fuel_stock(
+                parse_stockpile_response(await gs.conn.execute_write(build_stockpile_query()))
+            )
+        except Exception as e:
+            errors.append(f"fuel: {e}")
+
+    nukes: dict | None = None
+    try:
+        nukes = parse_nuke_watch(await gs.conn.execute_write(build_nuke_watch_query()))
+        if not valid(nukes):
+            errors.append(f"nukes: fallout scan failed ({nukes.get('error') or 'no reply'})")
+            nukes = None  # never a baseline; the daemon keeps the old one
+    except Exception as e:
+        errors.append(f"nukes: {e}")
+
+    spies: dict | None = None
+    try:
+        sc = parse_spy_capacity(await gs.conn.execute_write(build_spy_capacity_query()))
+        if sc is not None:
+            spies = {"count": sc[0], "capacity": sc[1]}
+    except Exception as e:
+        errors.append(f"spies: {e}")
+
     ov_d = _jsonable(ov)
     ov_d.pop("rankings", None)
     unit_rows = []
@@ -255,7 +302,7 @@ async def capture(gs: Any) -> dict:
         "captured_at": time.time(),
         "overview": ov_d,
         "units": unit_rows,
-        "cities": [_jsonable(c) for c in cities],
+        "cities": city_rows,
         "threats": snap_threats,
         "civs": civs,
         "notifications": notes,
@@ -264,8 +311,19 @@ async def capture(gs: Any) -> dict:
         "space": space,
         "reactors": reactors,
         "wc": wc,
+        "fuel": fuel,
+        "nukes": nukes,
+        "spies": spies,
         "errors": errors,
     }
+
+
+def keep_nuke_baseline(snap: dict, old: dict | None) -> dict:
+    """Carry the last good fallout baseline over a failed scan (in place)."""
+    if isinstance(snap, dict) and "nukes" in snap and not valid(snap["nukes"]):
+        if isinstance(old, dict) and valid(old.get("nukes")):
+            snap["nukes"] = old["nukes"]
+    return snap
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +444,13 @@ def _compact_city(c: dict) -> dict:
         "pillaged": len(c.get("pillaged_districts") or [])
         + len(c.get("pillaged_buildings") or [])
         + len(c.get("pillaged_improvements") or []),
+        "amenities_have": c.get("amenities_have"),
+        "amenities_need": c.get("amenities_need"),
+        "project_progress": c.get("project_progress"),
+        "project_cost": c.get("project_cost"),
+        "power_required": c.get("power_required") or 0,
+        "power_have": c.get("power_have") or 0,
+        "power_full": c.get("power_full", True),
     }
 
 
@@ -494,6 +559,29 @@ def _diff(cur: dict, prev: dict) -> list[dict]:
                         "y": c["y"],
                     }
                 )
+
+    # Only cities with a readable count last time take part.
+    readable = {
+        c["city_id"]: c
+        for c in prev.get("cities") or []
+        if c.get("amenities_need") is not None and c.get("amenities_have") is not None
+    }
+    if readable:
+        was = sum(1 for c in readable.values() if amenity_shortfall(c) > 0)
+        short = [
+            c
+            for c in cur.get("cities") or []
+            if c.get("city_id") in readable and amenity_shortfall(c) > 0
+        ]
+        if len(short) - was >= AMENITY_JUMP:
+            out.append(
+                {
+                    "kind": "AMENITY_JUMP",
+                    "msg": f"Cities below amenity need {was} -> {len(short)} "
+                    "(lost luxuries? a war cancels luxury trades); expect a yield drop",
+                    "count": len(short),
+                }
+            )
 
     prev_civs = _civ_map(prev)
     for pid, now in _civ_map(cur).items():
@@ -709,6 +797,66 @@ def _tripwires(cur: dict, diff: list[dict], civs: dict[Any, dict]) -> list[dict]
             }
         )
 
+    # Unpowered cities lose building yields; a powered-only project stalls.
+    fuel_s = format_fuel(cur.get("fuel"))
+    for c in cur.get("cities") or []:
+        short = power_shortfall(c)
+        if short <= 0:
+            continue
+        msg = (
+            f"{c['name']} power {c.get('power_have', 0):g}/{c.get('power_required', 0):g} "
+            f"(short {short:g})"
+        )
+        if fuel_s:
+            msg += f"; fuel: {fuel_s}"
+        build = str(c.get("currently_building") or "")
+        if build in POWERED_PROJECTS:
+            msg += f" | !! building {build}: adds no light years while unpowered"
+        wires.append(
+            {
+                "kind": "UNPOWERED",
+                "msg": msg,
+                "x": c.get("x"),
+                "y": c.get("y"),
+                "city_id": c.get("city_id"),
+                "powered_project": build in POWERED_PROJECTS,
+            }
+        )
+
+    short_cities = [
+        (amenity_shortfall(c), c) for c in cur.get("cities") or [] if amenity_shortfall(c) > 0
+    ]
+    if len(short_cities) >= AMENITY_SHORT_CITIES:
+        short_cities.sort(key=lambda p: -p[0])
+        total = sum(n for n, _ in short_cities)
+        names = ", ".join(f"{c['name']} -{n}" for n, c in short_cities[:5])
+        more = f" (+{len(short_cities) - 5} more)" if len(short_cities) > 5 else ""
+        wires.append(
+            {
+                "kind": "AMENITY_SHORT",
+                "msg": f"{len(short_cities)} cities below amenity need, total short "
+                f"{total}: {names}{more}",
+                "x": None,
+                "y": None,
+                "count": len(short_cities),
+                "total": total,
+            }
+        )
+
+    sp = cur.get("spies") or {}
+    if isinstance(sp.get("count"), int) and isinstance(sp.get("capacity"), int):
+        if sp["count"] < sp["capacity"]:
+            open_n = sp["capacity"] - sp["count"]
+            wires.append(
+                {
+                    "kind": "SPY_SLOT_OPEN",
+                    "msg": f"{sp['count']}/{sp['capacity']} spies: {open_n} slot"
+                    f"{'s' if open_n != 1 else ''} open, build or buy a spy",
+                    "x": None,
+                    "y": None,
+                }
+            )
+
     # Nuclear plants age toward accidents; recommissioning resets the age.
     recommissioning = {
         c.get("city_id") % 65536
@@ -822,6 +970,42 @@ def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None)
     if end_turn is not None and turn is not None and 1 <= turn - end_turn[0] <= MAX_PREV_GAP:
         events = end_turn[1]
 
+    wires = _tripwires(cur, diff, civs)
+    blasts: list[dict] = []
+    if have_prev and prev is not None:
+        notes = [n.get("type_name", "") for n in cur.get("notifications") or []]
+        # cur is always this capture's own scan; None when it failed.
+        blasts = classify(prev.get("nukes"), cur.get("nukes"), notes)
+        if not valid(cur.get("nukes")) and valid(prev.get("nukes")):
+            diff.append(
+                {"kind": "NUKE_WATCH", "msg": "nuke watch unavailable (fallout scan failed)"}
+            )
+    strikes = [b for b in blasts if b["class"] == "nuke"]
+    for b in blasts:
+        if b["class"] == "accident":
+            wires.append(
+                {"kind": "REACTOR_ACCIDENT", "msg": event_line(b), "x": b["x"], "y": b["y"]}
+            )
+        elif b["class"] == "unexplained":
+            diff.append(
+                {"kind": "FALLOUT_UNEXPLAINED", "msg": event_line(b), "x": b["x"], "y": b["y"]}
+            )
+    if strikes:
+        banner = banner_lines(strikes, cur.get("nukes"))
+        ours = any(s_["ours"] for s_ in strikes)
+        wires.insert(
+            0,
+            {
+                "kind": "NUKE_USED",
+                "msg": "; ".join(banner[1:-1]),
+                "banner": banner,
+                "ours": ours,
+                "strikes": strikes,
+                "x": strikes[0]["x"],
+                "y": strikes[0]["y"],
+            },
+        )
+
     return {
         "turn": turn,
         "game_id": cur.get("game_id"),
@@ -836,7 +1020,10 @@ def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None)
         "map": cur.get("map") or parse_map([]),
         "reactors": cur.get("reactors") or [],
         "wc": cur.get("wc"),
-        "tripwires": _tripwires(cur, diff, civs),
+        "tripwires": wires,
+        "wmd_wars": wmd_war_line(cur.get("nukes")),
+        "fuel": cur.get("fuel") or {},
+        "spies": cur.get("spies"),
         "hot_zones": _hot_zones(cur, civs),
         "notifications": cur.get("notifications") or [],
         "errors": cur.get("errors") or [],
@@ -871,9 +1058,15 @@ def _wc_note(wc: dict | None) -> str:
 def render(report: dict) -> str:
     L: list[str] = []
     ov = report.get("overview") or {}
+    wires = report.get("tripwires") or []
+    for w in wires:
+        if w.get("kind") == "NUKE_USED":
+            L.extend(w.get("banner") or [f"NUKE_USED: {w['msg']}"])
+            L.append("")
     L.append(f"== Turn {report.get('turn')} ({report.get('game_id')}) ==")
-    for w in report.get("tripwires") or []:
-        L.append(f"!! {w['kind']}: {w['msg']}")
+    for w in wires:
+        if w.get("kind") != "NUKE_USED":
+            L.append(f"!! {w['kind']}: {w['msg']}")
     L.append(
         f"Gold {_f(ov.get('gold'))} ({_f(ov.get('gpt'), 1)}/t) | "
         f"Sci {_f(ov.get('science'), 1)} Cul {_f(ov.get('culture'), 1)} "
@@ -898,6 +1091,9 @@ def render(report: dict) -> str:
             "Reactors: "
             + ", ".join(f"{r['name']} age {r['age']}" for r in reactors)
         )
+
+    if report.get("wmd_wars"):
+        L.append(report["wmd_wars"])
 
     diff = report.get("ai_turn_diff") or []
     if diff:
@@ -932,11 +1128,21 @@ def render(report: dict) -> str:
             flags.append(f"{c['pillaged']} pillaged")
         if (c.get("loyalty_per_turn") or 0) < 0:
             flags.append(f"loyalty {_f(c.get('loyalty'))} {_f(c.get('loyalty_per_turn'), 1)}/t")
+        if amenity_shortfall(c) > 0:
+            flags.append(f"amenities {c['amenities_have']}/{c['amenities_need']}")
+        if power_shortfall(c) > 0:
+            flags.append(f"power {c.get('power_have', 0):g}/{c.get('power_required', 0):g}")
         build = c.get("building")
         idle = build in (None, "", "NONE")
         L.append(
             f"  {c['name']} ({c['x']},{c['y']}) pop {c.get('pop')} | "
-            + ("IDLE" if idle else f"{build} {c.get('turns_left')}t")
+            + (
+                "IDLE"
+                if idle
+                else project_progress_text(
+                    build, c.get("project_progress"), c.get("project_cost"), c.get("turns_left")
+                )
+            )
             + f" | food {_f(c.get('food_surplus'), 1)}"
             + (" | " + ", ".join(flags) if flags else "")
         )
