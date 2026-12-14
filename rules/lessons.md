@@ -236,7 +236,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** FireTuner doesn't work in hotseat, and probing it there crashes the game. Never send `LSQ:` (or anything past `APP:`) to the tuner unless it's a single-player game.
   - **Why:** 2026-12-13, two hotseat probes. In hotseat the tuner listens on 4319 (not 4318) and answers `APP:` as Civ 6, but `LSQ:` returns no Lua states and the game crashes right after (EXCEPTION_ACCESS_VIOLATION reading 0x0). It happened at the "Player 1's turn" curtain and again mid-turn on the map.
-  - **Check:** A listener on 4319 instead of 4318 means a multiplayer/hotseat session: report it and stop. Multi-agent play needs the single-player puppeteer design in `docs/agent-vs-agent.md`.
+  - **Check:** No listener on 4318 (only 4319, which is up in single-player too) means a multiplayer/hotseat session: report it and stop. Multi-agent play needs the single-player puppeteer design in `docs/agent-vs-agent.md`.
 
 - **Rule:** When `end_turn` pauses for diplomacy, resend all 5 reflection fields on the retry.
   - **Why:** T6 Rome game, the retry after a Persia greeting with empty reflections was rejected.
