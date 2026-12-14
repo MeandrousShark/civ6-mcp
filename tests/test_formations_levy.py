@@ -146,7 +146,7 @@ local csInf = {
 }
 local myInf = {
     CanLevyMilitary = function(_, cs) return STATE.can end,
-    GetLevyMilitaryCost = function(_, cs) return 240 end,
+    GetLevyMilitaryCost = function(_, cs) return STATE.cost or 240 end,
 }
 Players = {
     [0] = {
@@ -195,8 +195,20 @@ def test_levy_reports_cost_and_units():
 def test_levy_refusal_reasons():
     lua, lines = _levy(can=False, suz=3, counter=2, gold=100)
     out = asyncio.run(_gs(lua, lines).levy_military(9))
-    assert out.startswith("Error: CANNOT_LEVY|Kabul: we are not its suzerain; a levy is already active; need 240 gold, have 100")
+    assert out == "Error: CANNOT_LEVY|Kabul: we are not its suzerain; a levy is already active (28 turns left); need 240 gold, have 100"
     assert list(lua.eval("REQ").values()) == []
+
+
+def test_levy_already_active_drops_cost_and_shows_turns_left():
+    lua, lines = _levy(can=False, suz=0, counter=5, cost=0)
+    out = asyncio.run(_gs(lua, lines).levy_military(9))
+    assert out == "Error: CANNOT_LEVY|Kabul: a levy is already active (25 turns left)"
+
+
+def test_levy_inactive_refusal_keeps_cost():
+    lua, lines = _levy(can=False, suz=3, counter=-1, gold=500)
+    out = asyncio.run(_gs(lua, lines).levy_military(9))
+    assert out == "Error: CANNOT_LEVY|Kabul: we are not its suzerain. Cost 240 gold, lasts 30 turns"
 
 
 def test_levy_unconfirmed():
@@ -218,3 +230,54 @@ def test_levy_ignores_units_that_were_already_ours():
     # a unit from the city-state that was already ours is not a new levy
     out = asyncio.run(_gs(lua, lines).levy_military(9))
     assert out.startswith("LEVY_UNCONFIRMED|") and "Musketman" not in out
+
+
+# -- corps/army labels in get_units and the snapshot
+
+UNITS_LUA = r"""
+MilitaryFormationTypes = {STANDARD_FORMATION = 0, CORPS_FORMATION = 1, ARMY_FORMATION = 2}
+GameInfo = {Units = {[1] = {UnitType = "UNIT_WARRIOR", Combat = 20, RangedCombat = 0}}}
+Locale = {Lookup = function(s) return s end}
+Game = {GetLocalPlayer = function() return 0 end}
+local function mk(id, form)
+    return {GetX = function() return 3 end, GetY = function() return 4 end, GetID = function() return id end,
+        GetType = function() return 1 end, GetName = function() return "Warrior" end,
+        GetBuildCharges = function() return 0 end, GetGreatPerson = function() return nil end,
+        GetSpreadCharges = function() return 0 end, GetReligionType = function() return -1 end,
+        GetMovesRemaining = function() return 0 end, GetMaxMoves = function() return 2 end,
+        GetMaxDamage = function() return 100 end, GetDamage = function() return 0 end,
+        GetMilitaryFormation = function() return form end}
+end
+local list = {mk(1, 0), mk(2, 1), mk(3, 2)}
+UnitManager = {CanStartCommand = function() return false end}
+UnitCommandTypes = {UPGRADE = 1}
+Players = {[0] = {GetUnits = function() return {Members = function() return ipairs(list) end} end}}
+"""
+
+
+def test_units_query_reports_formation_and_labels_it():
+    from civ_mcp.narrate import narrate_units
+
+    lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+    lines: list[str] = []
+    lua.globals().print = lambda *v: lines.append("\t".join(str(x) for x in v))
+    lua.execute(UNITS_LUA)
+    lua.execute(lq.build_units_query())
+    units = lq.parse_units_response(lines)
+    assert [u.formation for u in units] == ["", "Corps", "Army"]
+    out = narrate_units(units)
+    assert "  Warrior (UNIT_WARRIOR)" in out
+    assert "  Warrior Corps (UNIT_WARRIOR)" in out
+    assert "  Warrior Army (UNIT_WARRIOR)" in out
+
+
+def test_snapshot_unit_line_shows_formation():
+    from civ_mcp.scripting import snapshot as sn
+
+    rep = {"units": [
+        {"unit_id": 1, "name": "Warrior", "x": 1, "y": 2, "hp": 100, "max_hp": 100, "moves": 2, "military": True, "formation": "Corps"},
+        {"unit_id": 2, "name": "Warrior", "x": 1, "y": 3, "hp": 100, "max_hp": 100, "moves": 2, "military": True},
+    ]}
+    text = sn.render(rep)
+    assert "Warrior Corps #1 (1,2)" in text and "Warrior #2 (1,3)" in text
+    assert sn._compact_unit({"unit_id": 1, "formation": "Army"})["formation"] == "Army"

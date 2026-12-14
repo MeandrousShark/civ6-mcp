@@ -174,6 +174,9 @@ def test_dump_refusal_is_not_dumped():
     civ = ProjCiv([_site(occupants=[_occ(100)])], [_b(100, 10, 10)], dump_result="Error: CANNOT_DUMP|once per city")
     lines, _ = projects.dump_projects(civ)
     assert lines == ["NOT DUMPED Rome PROJECT_X 500/1500: builder 100 (Error: CANNOT_DUMP|once per city)"]
+    long = "Error: CANNOT_DUMP|" + "reason " * 40 + "END"
+    civ = ProjCiv([_site(occupants=[_occ(100)])], [_b(100, 10, 10)], dump_result=long)
+    assert projects.dump_projects(civ)[0] == [f"NOT DUMPED Rome PROJECT_X 500/1500: builder 100 ({long})"]
     civ = ProjCiv([_site(occupants=[_occ(100)])], [_b(100, 10, 10)], dump_result="PROJECT_PRODUCTION_UNCONFIRMED|x")
     assert projects.dump_projects(civ)[0][0].startswith("NOT DUMPED")
 
@@ -187,7 +190,7 @@ def test_nearest_reachable_builder_marches_then_dumps_on_arrival():
     assert used == {101}
     assert civ.calls[0] == ("unit_action", {"unit_id": 101, "action": "move", "target_x": 10, "target_y": 10})
     assert civ.calls[1] == ("unit_action", {"unit_id": 101, "action": "project_production"})
-    assert lines[0] == "MARCHING Rome PROJECT_X 500/1500: builder 101 -> the district, ~1 turn(s)"
+    assert lines[0] == "MARCHING Rome PROJECT_X 500/1500: builder 101 -> the district, this turn"
     assert lines[1].startswith("DUMPED")
 
 
@@ -377,6 +380,21 @@ def test_plan_user_units_cli(state_dir, monkeypatch, capsys):
     assert cli.cmd_plan(parse(["plan", "user-units", "add", "x"])) == 2
 
 
+def test_plan_user_units_add_creates_missing_plan(state_dir, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_civ", lambda: SkipCiv([]))
+    parse = cli.build_parser().parse_args
+    assert not cli.paths.plan_path("rome_-5").exists()
+    # remove/list and bad input keep saying there is no plan, and create nothing
+    for argv in (["remove", "5"], [], ["add"], ["add", "x"]):
+        with pytest.raises(SystemExit, match="no plan for rome_-5"):
+            cli.cmd_plan(parse(["plan", "user-units", *argv]))
+        assert not cli.paths.plan_path("rome_-5").exists()
+    assert cli.cmd_plan(parse(["plan", "user-units", "add", "5", "6"])) == 0
+    out = capsys.readouterr().out
+    assert "created it" in out and out.splitlines()[-1] == "User units: 5, 6"
+    assert orders.Plan.load("rome_-5").user_units == [5, 6]
+
+
 def test_dump_projects_cli_parser():
     args = cli.build_parser().parse_args(["dump-projects", "--dry-run", "--max-turns", "3"])
     assert args.dry_run and args.max_turns == 3 and args.fn is cli.cmd_dump_projects
@@ -407,7 +425,7 @@ def test_assignment_is_global_by_fewest_turns():
     assert used == {1, 2}
     assert lines == [
         "PLAN MARCH Rome PROJECT_X 500/1500: builder 2 -> the district, ~2 turn(s)",
-        "PLAN MARCH Ostia PROJECT_X 500/1500: builder 1 -> the district, ~1 turn(s)",
+        "PLAN MARCH Ostia PROJECT_X 500/1500: builder 1 -> the district, this turn",
     ]
 
 
@@ -448,7 +466,7 @@ def test_dump_only_from_fresh_occupancy_and_once_per_builder():
     civ = ProjCiv(sites, [_b(101, 11, 10)], paths={101: 0}, after=after)
     lines, _ = projects.dump_projects(civ)
     assert [c[1]["action"] for c in civ.calls] == ["move"]
-    assert lines == ["MARCHING Rome PROJECT_X 500/1500: builder 101 -> the district, ~1 turn(s)"]
+    assert lines == ["MARCHING Rome PROJECT_X 500/1500: builder 101 -> the district, this turn"]
 
 
 def test_no_royal_society_does_nothing():

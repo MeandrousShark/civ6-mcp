@@ -467,6 +467,7 @@ def _compact_unit(u: dict) -> dict:
         "max_moves": u.get("max_moves"),
         "military": _is_mil(u),
         "charges": u.get("build_charges"),
+        "formation": u.get("formation") or "",
     }
 
 
@@ -1154,7 +1155,8 @@ def render(report: dict) -> str:
     for u in mil:
         hp = f"{u.get('hp')}/{u.get('max_hp')}"
         L.append(
-            f"  {u.get('name')} #{u['unit_id']} ({u['x']},{u['y']}) {hp}HP "
+            f"  {u.get('name')}{' ' + u['formation'] if u.get('formation') else ''} "
+            f"#{u['unit_id']} ({u['x']},{u['y']}) {hp}HP "
             f"mv {_f(u.get('moves'), 1)}"
         )
     if civ_units:

@@ -222,6 +222,7 @@ class UnitInfo:
     upgrade_cost: int = 0
     valid_improvements: list[str] = field(default_factory=list)
     religion: str = ""
+    formation: str = ""  # "", "Corps" or "Army"
 
 
 @dataclass

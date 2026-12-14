@@ -39,16 +39,33 @@ from civ_mcp.lua.models import (
 # names the replacement and is the fallback. civmcpExclusive[type] lists the
 # governments from GameInfo.Policy_GovernmentExclusives_XP2 (ToolTipHelper.lua).
 _LUA_POLICY_FLAGS = """
-local civmcpObsBy = {}
+local civmcpObsRaw = {}
 pcall(function()
     for row in GameInfo.ObsoletePolicies() do
         local newer = row.ObsoletePolicy and GameInfo.Policies[row.ObsoletePolicy]
         if newer and pCulture:IsPolicyUnlocked(newer.Index) then
-            local prev = civmcpObsBy[row.PolicyType]
-            civmcpObsBy[row.PolicyType] = (prev and (prev .. ",") or "") .. newer.PolicyType
+            local l = civmcpObsRaw[row.PolicyType] or {}
+            l[#l + 1] = newer.PolicyType
+            civmcpObsRaw[row.PolicyType] = l
         end
     end
 end)
+-- Follow the chain to the newest unlocked cards that are not obsolete themselves.
+local civmcpObsBy = {}
+local function civmcpResolve(t, seen, out)
+    if seen[t] then return end
+    seen[t] = true
+    local l = civmcpObsRaw[t]
+    if not l then out[#out + 1] = t return end
+    for _, n in ipairs(l) do civmcpResolve(n, seen, out) end
+end
+for t, l in pairs(civmcpObsRaw) do
+    local out = {}
+    local seen = {[t] = true}
+    for _, n in ipairs(l) do civmcpResolve(n, seen, out) end
+    if #out == 0 then out = l end
+    civmcpObsBy[t] = table.concat(out, ",")
+end
 local function civmcpObsoleteBy(pe)
     local ok, v = pcall(function() return pCulture:IsPolicyObsolete(pe.Hash) end)
     if ok and v ~= nil then
@@ -635,13 +652,19 @@ if not inf:CanLevyMilitary(cs) then
     local suz = -1
     pcall(function() suz = csInf:GetSuzerain() end)
     if suz ~= me then why[#why + 1] = "we are not its suzerain" end
-    local okA, active = pcall(function() return csInf:GetLevyTurnCounter() >= 0 end)
-    if okA and active then why[#why + 1] = "a levy is already active" end
+    -- Cost reads 0 while a levy is active, so show turns left instead (UnitFlagManager.lua)
+    local okA, counter = pcall(function() return csInf:GetLevyTurnCounter() end)
+    local active = okA and counter ~= nil and counter >= 0
+    if active then
+        local left = turns - counter
+        why[#why + 1] = "a levy is already active" .. (left > 0 and (" (" .. left .. " turns left)") or "")
+    end
     if gold < cost then why[#why + 1] = "need " .. cost .. " gold, have " .. math.floor(gold) end
     local okW, war = pcall(function() return Players[me]:GetDiplomacy():IsAtWarWith(cs) end)
     if okW and war then why[#why + 1] = "we are at war with it" end
     if #why == 0 then why[1] = "the game refused it" end
-    {_bail_lua('"ERR:CANNOT_LEVY|" .. name .. ": " .. table.concat(why, "; ") .. ". Cost " .. cost .. " gold, lasts " .. turns .. " turns"')}
+    local tail = active and "" or (". Cost " .. cost .. " gold, lasts " .. turns .. " turns")
+    {_bail_lua('"ERR:CANNOT_LEVY|" .. name .. ": " .. table.concat(why, "; ") .. tail')}
 end
 local ids = {{}}
 for _, u in Players[me]:GetUnits():Members() do ids[#ids + 1] = tostring(u:GetID()) end
@@ -983,16 +1006,14 @@ def _parse_policy_change(p: list[str]) -> dict:
 def policy_change_free(change: dict | None) -> bool | None:
     """True when re-slotting cards costs nothing this turn, None if unknown.
 
-    Same order as GovernmentScreen.lua:1383-1393: a change already made means
-    not free, otherwise an unlock cost of 0 means free. The civic and
-    government flags never override a positive cost.
+    The unlock cost decides: 0 is free even after a change was made (the game
+    UI hides its buttons then, but set_policies still applies; live-tested),
+    a positive cost is not free, an unreadable cost is unknown.
     """
     if not change:
         return None
-    if change.get("change_made"):
-        return False
     cost = change.get("cost")
-    if cost is None or change.get("change_made") is None:
+    if cost is None:
         return None
     return cost == 0
 

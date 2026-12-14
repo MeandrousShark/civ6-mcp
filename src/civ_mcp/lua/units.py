@@ -187,7 +187,14 @@ for i, u in Players[id]:GetUnits():Members() do
             end
             if #meList > 0 then validImps = table.concat(meList, ";") end
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName)
+        -- Corps/army formation (as in the form_corps readback); "" for a single unit
+        local formation = ""
+        pcall(function()
+            local f = u:GetMilitaryFormation()
+            if MilitaryFormationTypes and f == MilitaryFormationTypes.CORPS_FORMATION then formation = "Corps"
+            elseif MilitaryFormationTypes and f == MilitaryFormationTypes.ARMY_FORMATION then formation = "Army" end
+        end)
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. formation)
     end
 end
 print("{SENTINEL}")
@@ -1442,7 +1449,7 @@ if not can then
         end
     end
     local why = #reasons > 0 and table.concat(reasons, "; ") or "the game refused it"
-    {_bail_lua('"ERR:CANNOT_DUMP|" .. why .. ". " .. cname .. " is building " .. row.ProjectType .. " (" .. prog .. "/" .. cost .. "). Usual causes: no Royal Society, or a builder already dumped its charges in " .. cname .. " this turn (once per city per turn)"')}
+    {_bail_lua('"ERR:CANNOT_DUMP|" .. why .. ". " .. cname .. " is building " .. row.ProjectType .. " (" .. prog .. "/" .. cost .. "). Most likely a builder already dumped its charges in " .. cname .. " this turn (once per city per turn)"')}
 end
 UnitManager.RequestCommand(unit, cmdHash)
 print("OK:SENT|" .. city:GetID() .. "|" .. cname .. "|" .. row.ProjectType .. "|" .. prog .. "|" .. cost .. "|" .. charges .. "|" .. row.Index .. "|" .. hash)
@@ -1702,6 +1709,7 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
             [v for v in valid_imps_raw.split(";") if v] if valid_imps_raw else []
         )
         religion = parts[16] if len(parts) > 16 else ""
+        formation = parts[17] if len(parts) > 17 else ""
         units.append(
             UnitInfo(
                 unit_id=int(parts[0]),
@@ -1724,6 +1732,7 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 upgrade_cost=upgrade_cost,
                 valid_improvements=valid_imps,
                 religion=religion,
+                formation=formation,
             )
         )
     return units

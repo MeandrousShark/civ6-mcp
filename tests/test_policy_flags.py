@@ -23,10 +23,19 @@ policy(0, "POLICY_URBAN_PLANNING", "SLOT_ECONOMIC")
 policy(1, "POLICY_RATIONALISM", "SLOT_ECONOMIC")
 policy(2, "POLICY_NEW_DEAL", "SLOT_ECONOMIC")
 policy(3, "POLICY_AGOGE", "SLOT_MILITARY")
-local order = {POL[0], POL[1], POL[2], POL[3]}
+policy(4, "POLICY_OLD", "SLOT_MILITARY")
+policy(5, "POLICY_MID", "SLOT_MILITARY")
+policy(6, "POLICY_NEW", "SLOT_MILITARY")
+policy(7, "POLICY_CYC_A", "SLOT_MILITARY")
+policy(8, "POLICY_CYC_B", "SLOT_MILITARY")
+local order = {POL[0], POL[1], POL[2], POL[3], POL[4], POL[5], POL[6], POL[7], POL[8]}
 setmetatable(POL, {__call = function() local i = 0 return function() i = i + 1 return order[i] end end})
 local obsRows = {{PolicyType = "POLICY_URBAN_PLANNING", ObsoletePolicy = "POLICY_RATIONALISM"},
-                 {PolicyType = "POLICY_AGOGE", ObsoletePolicy = "POLICY_NOT_YET"}}
+                 {PolicyType = "POLICY_AGOGE", ObsoletePolicy = "POLICY_NOT_YET"},
+                 {PolicyType = "POLICY_OLD", ObsoletePolicy = "POLICY_MID"},
+                 {PolicyType = "POLICY_MID", ObsoletePolicy = "POLICY_NEW"},
+                 {PolicyType = "POLICY_CYC_A", ObsoletePolicy = "POLICY_CYC_B"},
+                 {PolicyType = "POLICY_CYC_B", ObsoletePolicy = "POLICY_CYC_A"}}
 local exclRows = {{PolicyType = "POLICY_NEW_DEAL", GovernmentType = "GOVERNMENT_DEMOCRACY"}}
 local function rows(t) return function() local i = 0 return function() i = i + 1 return t[i] end end end
 GameInfo = {
@@ -43,7 +52,7 @@ local culture = {
     GetNumPolicySlots = function() return 2 end,
     GetSlotType = function(_, s) return s == 0 and 0 or 1 end,
     GetSlotPolicy = function(_, s) return slotPolicy[s] end,
-    IsPolicyUnlocked = function(_, idx) return idx == 0 or idx == 1 or idx == 2 or idx == 3 end,
+    IsPolicyUnlocked = function(_, idx) return idx >= 0 and idx <= 8 end,
     CanSlotPolicy = function(_, idx) return not (STATE.lockdeal and idx == 2) end,
     IsPolicyObsolete = function(_, h)
         if not STATE.engine then error("no such method") end
@@ -98,6 +107,21 @@ def test_table_fallback_when_engine_check_missing():
     assert avail["POLICY_AGOGE"].obsolete_by == ""  # its newer card is not unlocked
 
 
+def test_obsolete_chain_names_newest_card():
+    gov = _status(engine=False)
+    avail = {p.policy_type: p for p in gov.available_policies}
+    assert avail["POLICY_OLD"].obsolete_by == "POLICY_NEW"  # not the intermediate POLICY_MID
+    assert avail["POLICY_MID"].obsolete_by == "POLICY_NEW"
+    assert avail["POLICY_NEW"].obsolete_by == ""
+    assert avail["POLICY_CYC_A"].obsolete_by == "POLICY_CYC_B"  # cycle does not hang
+
+
+def test_set_policies_obsolete_refusal_names_newest_card():
+    lua, lines = _rt(engine=False)
+    lua.execute(lq.build_set_policies({1: "POLICY_OLD"}))
+    assert "ERR:POLICY_OBSOLETE|POLICY_OLD is obsolete (replaced by POLICY_NEW)" in lines[0]
+
+
 @pytest.mark.parametrize(
     "state, why",
     [
@@ -136,12 +160,13 @@ def test_set_policies_still_sets_current_card():
     [
         ({"civic": True, "cost": 150}, False),  # flags don't override a positive cost
         ({"govch": True, "cost": 150}, False),
-        ({"civic": True, "cost": 0, "made": True}, False),  # change already made
-        ({"cost": 0, "made": True}, False),
+        ({"civic": True, "cost": 0, "made": True}, True),  # cost 0 is free even after a change
+        ({"cost": 0, "made": True}, True),
+        ({"cost": 150, "made": True}, False),
         ({"cost": 0}, True),
     ],
 )
-def test_free_follows_government_screen_order(state, free):
+def test_free_follows_unlock_cost(state, free):
     gov = _status(**state)
     assert lq.policy_change_free(gov.change) is free
     out = narrate_policies(gov)
@@ -151,6 +176,12 @@ def test_free_follows_government_screen_order(state, free):
 def test_change_made_line():
     out = narrate_policies(_status(made=True))
     assert "not free this turn (a change was already made)" in out
+
+
+def test_change_made_but_zero_cost_is_free():
+    out = narrate_policies(_status(made=True, cost=0))
+    assert "Card changes: FREE this turn (no unlock cost; a change was already made" in out
+    assert "set_policies still applies them" in out
 
 
 def test_unslottable_unlocked_cards_are_listed_with_flags():

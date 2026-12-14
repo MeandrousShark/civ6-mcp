@@ -114,7 +114,8 @@ def test_dump_refusals(state, err):
     assert lines[0].startswith(err)
     assert list(lua.eval("REQ").values()) == []
     if "can" in state:
-        assert "once per city per turn" in lines[0]
+        assert "already dumped" in lines[0] and "once per city per turn" in lines[0]
+        assert "no Royal Society" not in lines[0]
 
 
 def test_dump_unsupported_ruleset():

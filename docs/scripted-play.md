@@ -65,7 +65,7 @@ sessions.
 | `civ snapshot [--json]` | Turn-start report: overview, cities, units, threats, AI-turn diff, tripwires, hot zones |
 | `civ run FILE [--dry-run] [--gold-cap N] [--allow-destructive] [--no-save]` | Run a script with rails and print its report |
 | `civ plan [show\|path\|init]` | The per-game plan file (strategy + standing orders) |
-| `civ plan user-units [list\|add\|remove] [ID ...]` | Units the user drives by hand; orders, `civ skip` and `move_and_verify` leave them alone |
+| `civ plan user-units [list\|add\|remove] [ID ...]` | Units the user drives by hand; orders, `civ skip` and `move_and_verify` leave them alone. `add` creates the plan file if the game has none |
 | `civ orders [--dry-run]` | Apply standing orders (city queues, research, builders, marches) |
 | `civ skip [--exclude ID ...]` | Skip every unit with moves left except user units (drops user ids of units that are gone) |
 | `civ dump-projects [--dry-run] [--max-turns N]` | Needs the Royal Society (prints `SKIP: no Royal Society` otherwise). Plans all project cities at once: each builder with charges (reachable within N turns, default 2) goes to at most one city, fewest turns first, onto the project's district or a free tile next to it if a civilian holds it, and dumps all its charges (`unit_action project_production`) when it's on the tile with moves left. `--dry-run` prints the plan only |

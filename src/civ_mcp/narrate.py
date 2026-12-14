@@ -207,7 +207,7 @@ def narrate_units(
             else f"{u.moves_remaining:.1f}/{int(u.max_moves)}"
         )
         lines.append(
-            f"  {u.name} ({u.unit_type}) at ({u.x},{u.y}) —{strength} "
+            f"  {u.name}{' ' + u.formation if u.formation else ''} ({u.unit_type}) at ({u.x},{u.y}) —{strength} "
             f"moves {moves_disp}{charges}{religion_flag}{status}{route_flag}{promo_flag}{upgrade_flag} "
             f"[id:{u.unit_id}, idx:{u.unit_index}]"
         )
@@ -1209,6 +1209,11 @@ def _policy_change_line(gov: lq.GovernmentStatus) -> str | None:
             else "government changed" if ch.get("gov_changed")
             else "no unlock cost"
         )
+        if ch.get("change_made"):
+            why = (
+                "no unlock cost; a change was already made, the game UI locks "
+                "further edits but set_policies still applies them"
+            )
         return f"Card changes: FREE this turn ({why})"
     cost = ch.get("cost")
     line = (

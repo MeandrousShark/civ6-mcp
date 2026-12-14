@@ -262,11 +262,21 @@ def cmd_plan(args: argparse.Namespace) -> int:
             orders.Plan.empty(game_id).save()
             print(f"plan created: {path}")
         return 0
+    if args.action == "user-units" and not path.exists() and _is_valid_add(args.rest):
+        from civ_mcp.scripting import orders
+
+        orders.Plan.empty(game_id).save()
+        print(f"no plan for {game_id}; created it ({path})")
     orders, plan = _load_plan(civ)
     if args.action == "user-units":
         return _plan_user_units(plan, args.rest)
     print(orders.render_plan(plan))
     return 0
+
+
+def _is_valid_add(rest: list[str]) -> bool:
+    """True for `add ID ...` with at least one integer id (so bad input creates no plan)."""
+    return bool(rest) and rest[0] == "add" and len(rest) > 1 and all(x.lstrip("-").isdigit() for x in rest[1:])
 
 
 def _plan_user_units(plan: Any, rest: list[str]) -> int:

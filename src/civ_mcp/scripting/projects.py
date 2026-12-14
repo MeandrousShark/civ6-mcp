@@ -29,8 +29,8 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
-def _head(res: Any) -> str:
-    return (str(res).strip().splitlines() or [""])[0][:160]
+def _head(res: Any, limit: int | None = 160) -> str:
+    return (str(res).strip().splitlines() or [""])[0][:limit]
 
 
 def _label(site: Any) -> str:
@@ -62,6 +62,11 @@ def _arrival_turns(est: Any) -> int | None:
     if t is None or t < 0:
         return None
     return int(t) + 1
+
+
+def _eta(turns: int) -> str:
+    """Arrival wording; arrival 1 means pathing turns 0, i.e. it gets there this turn."""
+    return "this turn" if turns <= 1 else f"~{turns} turn(s)"
 
 
 def _may_reach(b: Any, dist: int, max_turns: int) -> bool:
@@ -111,7 +116,8 @@ def _dump(civ: Any, site: Any, uid: int) -> str:
         if m:
             return f"DUMPED {_label(site)} -> {m.group(1)}/{m.group(2)}: builder {uid}"
         return f"DUMPED {_label(site)}: builder {uid} ({head})"
-    return f"NOT DUMPED {_label(site)}: builder {uid} ({head})"
+    # Full first line: the refusal reason is cut mid-word at 160 chars
+    return f"NOT DUMPED {_label(site)}: builder {uid} ({_head(res, None)})"
 
 
 def dump_projects(
@@ -225,7 +231,7 @@ def dump_projects(
         elif turns == 0:
             status[cid] = f"{pre}WAITING {_label(site)}: builder {uid} already on {where}"
         elif dry_run:
-            status[cid] = f"PLAN MARCH {_label(site)}: builder {uid} -> {where}, ~{turns} turn(s)"
+            status[cid] = f"PLAN MARCH {_label(site)}: builder {uid} -> {where}, {_eta(turns)}"
         else:
             res = civ.tool("unit_action", unit_id=uid, action="move", target_x=t[0], target_y=t[1])
             head = _head(res)
@@ -235,7 +241,7 @@ def dump_projects(
                 status[cid] = f"BLOCKED {_label(site)}: builder {uid} could not move to {t} ({head})"
             else:
                 moved.append((cid, uid))
-                status[cid] = f"MARCHING {_label(site)}: builder {uid} -> {where}, ~{turns} turn(s)"
+                status[cid] = f"MARCHING {_label(site)}: builder {uid} -> {where}, {_eta(turns)}"
 
     for site in open_sites:
         cid = int(_get(site, "city_id"))
