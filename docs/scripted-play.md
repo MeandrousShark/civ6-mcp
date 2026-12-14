@@ -5,13 +5,13 @@ FireTuner connection and serves every MCP tool over a unix socket; the agent
 runs one-off calls with the `civ` CLI and writes Python scripts for whole turn
 phases. That cuts model round-trips from about 16 per turn to about 4.
 
-Play guidance (turn flow, when to script, reviews): `.claude/rules/scripted-play.md`.
+Play guidance (turn flow, when to script, reviews): `rules/scripted-play.md`.
 
 ## Setup
 
 ```sh
 uv sync              # installs the `civ` command
-civ daemon start     # background; logs to ~/.civ6-mcp/scripting/daemon.log
+civ daemon start     # background; logs to $CIV_SCRIPTING_DIR/daemon.log
 civ daemon status
 civ daemon stop
 ```
@@ -19,12 +19,40 @@ civ daemon stop
 `civ daemon run` stays in the foreground. Start the game (with `EnableTuner=1`)
 before calling anything; the daemon reconnects on each call like the MCP server.
 
+Restart the daemon (`civ daemon stop`, then `start`) after pulling or editing
+code. It imports the package once, so tool fixes don't load until then.
+Reloading a save doesn't need a restart.
+
+Paths: state (plan file, `calls.jsonl`, snapshots, daemon log) lives in
+`CIV_SCRIPTING_DIR`, which defaults to `~/.civ6-mcp/scripting/`. On this
+machine it is set to `.civ-scripting/` in the repo (gitignored) from the fish
+and bash startup files, so sandboxed agents can write the plan file. The daemon
+and the client must see the same value. The socket is
+`$XDG_RUNTIME_DIR/civ6-mcp/daemon.sock` (`CIV_DAEMON_SOCK` overrides).
+
+### Don't run it next to the MCP server
+
 Don't run the MCP server against the same game at the same time. The daemon
 enters the same lifespan (telemetry, popup watcher, camera, game-over watchdog),
 so the two would duplicate those services and share one FireTuner port.
 
-Paths: state lives in `~/.civ6-mcp/scripting/` (`CIV_SCRIPTING_DIR` overrides).
-The socket is `$XDG_RUNTIME_DIR/civ6-mcp/daemon.sock` (`CIV_DAEMON_SOCK` overrides).
+Just having the MCP server enabled is enough to clash: its popup watcher
+connects to the game within about 0.5s of the server starting, with no tool
+calls at all. Before `civ daemon start`, disable the civ6 server in every
+client that loads it (in Claude Code: `/mcp`, then disable it), or close those
+sessions.
+
+### Sandboxed agents (Codex and similar)
+
+- Start the daemon outside the agent's sandbox (a normal terminal, or ask the
+  user). It needs a localhost TCP connection to FireTuner and writes telemetry
+  and the diary under `~/.civ6-mcp/`, which a workspace-write sandbox blocks.
+- Inside the sandbox the agent only runs `civ` client commands. Those need the
+  unix socket and write access to `CIV_SCRIPTING_DIR` (the repo, so already
+  writable). The socket path has not been tested under Codex's sandbox yet; if
+  `civ daemon status` can't reach it, set `CIV_DAEMON_SOCK` to a path inside the
+  repo for both the daemon and the client.
+- Use `.venv/bin/civ` if `civ` isn't on the sandbox's PATH.
 
 ## Commands
 
@@ -115,7 +143,7 @@ marches every turn until the unit arrives.
 ## Measuring
 
 Every daemon call is logged to the same telemetry as the MCP server, plus
-`~/.civ6-mcp/scripting/calls.jsonl` (tagged `cli` or `script:<run_id>`), so
+`$CIV_SCRIPTING_DIR/calls.jsonl` (tagged `cli` or `script:<run_id>`), so
 `civ stats` can tell model time from script time.
 
 ## Connection change
@@ -141,3 +169,34 @@ up the MCP server too.
   first drains for 0.1s (the old behavior), so late output or a late `ERR:`
   can't land in an unrelated call.
 - `CIV_MCP_LEGACY_DRAIN=1` restores the old timed drains entirely.
+
+## Known issues
+
+Open as of the end of the Rome game (T213). Fixes are planned in batches B and C
+(`docs/notes/batch-b-spec.md`).
+
+- `assign_governor` can't target a city-state (for Amani); assign her in the
+  game UI or with Lua where `PARAM_PLAYER_ONE` is the city-state's owner.
+- A `march` standing order reports OK for a target the unit can't reach (for
+  example a sea-domain admiral sent inland). Check with
+  `get_pathing_estimate` first.
+- A march's `then` action fires the turn after arrival, not on arrival with
+  moves left.
+- A move onto a tile with any foreign unit, including an ally's, is sent with
+  the attack modifier and reported as `CAPTURE_MOVE`.
+- `get_world_congress` can't show the agenda before the session opens; read it
+  with `Game.GetWorldCongress():GetResolutions(Game.GetLocalPlayer())`
+  (InGame) the turn before (see `rules/lessons.md`).
+- `set_policies` accepts cards a newer card makes obsolete; the game strips
+  them at turn processing (see `rules/lessons.md`).
+- `get_builder_tasks` can suggest mines on forested or rainforest hills.
+- `Plan.load` crashes if `commit_window` in the plan file isn't an object.
+- `restart_and_load` and `kill_game` match the native Linux process names only.
+
+## Dev notes
+
+- `docs/notes/batch-b-spec.md`: the next tool-fix batch (space, power,
+  amenities, nuke alarm, spy capacity), written as a coder brief.
+- `docs/notes/rome-endgame-turn.sh`: the turn helper used in the Rome endgame
+  (`start`/`finish` wrappers around snapshot, orders and a builder march).
+  Rome-specific coordinates; batch C turns its pieces into real `civ` commands.

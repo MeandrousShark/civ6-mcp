@@ -45,3 +45,6 @@ scripts/mission_control.sh
 docs/agent-essays/
 mission-control/
 docs/analysis/
+
+# civ daemon state (CIV_SCRIPTING_DIR)
+/.civ-scripting/

@@ -6,6 +6,23 @@ An MCP server connecting to a live Civilization VI game via FireTuner. You can r
 
 `end_turn` now runs **empire warnings** automatically — alerts for loyalty crises, idle trade routes, gold deficits, resource caps, scoreboard position, and military imbalance. These compensate for the most common blind spots, but don't replace periodic deep checks (victory progress, religion spread, diplomacy).
 
+## Play Rules
+
+Read these before playing; they carry the strategy, the scripted-play flow and the lessons from past games. Claude Code imports them below; agents that don't follow `@` imports (Codex, Gemini and others) must open all three files before the first turn:
+
+@rules/deity-playbook.md
+@rules/scripted-play.md
+@rules/lessons.md
+
+For the `civ` daemon (setup, commands, sandbox notes, known tool bugs), read `docs/scripted-play.md`.
+
+## Sessions with the user
+
+- Play in 10-turn batches. After each batch, stop with a recap (the check-in report in `rules/scripted-play.md`) and wait for the user to say go. During a batch, give a few words of progress between tool calls.
+- It's your game: the user is an experienced player who drops tips and corrections mid-turn. Treat them as strong suggestions, act on them right away, and still make the calls.
+- Log every correction, or mistake you catch yourself, in `rules/lessons.md` (Rule / Why / Check; update an existing rule instead of adding a near-copy).
+- Diplomacy is yours too: poll `get_pending_diplomacy` and `get_pending_trades` every turn and answer them. Never list diplomacy as a user move. The user sometimes makes trades or deals by hand.
+
 ## Coordinate System
 
 **Hex grid: (X, Y) where higher Y = visually south.**
@@ -76,7 +93,7 @@ Periodic checks worth doing regularly. The game doesn't surface most of this pro
 
 ## Strategic Patterns
 
-For Deity-specific benchmarks, IF/THEN triggers, envoy allocation, siege rules and verified game numbers, see `.claude/rules/deity-playbook.md`. Where it and this file disagree, the playbook wins.
+For Deity-specific benchmarks, IF/THEN triggers, envoy allocation, siege rules and verified game numbers, see `rules/deity-playbook.md`. Where it and this file disagree, the playbook wins.
 
 ### Moving Civilians
 Before moving a builder, settler, or trader to a new tile, `get_map_area` (radius 2) around the destination is worth the query. Civilians have zero combat strength — a single barbarian scout captures them. The cost of losing a builder (5-7 turns of production + charges) is almost always worse than taking one extra turn to check or escort.
@@ -233,7 +250,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 **Espionage:** `get_spies` → `spy_action(spy_id, action, ...)`. Actions: `travel` to a city first, then run operations (steal tech, neutralize governors, etc.). Offensive missions only work after the spy arrives.
 
-**City-states:** `get_city_states` → `send_envoy`. Suzerainty = +1 favor/turn. Types: Scientific/Industrial/Trade/Cultural/Religious/Militaristic. Envoy bonuses and allocation rules are in `.claude/rules/deity-playbook.md`.
+**City-states:** `get_city_states` → `send_envoy`. Suzerainty = +1 favor/turn. Types: Scientific/Industrial/Trade/Cultural/Religious/Militaristic. Envoy bonuses and allocation rules are in `rules/deity-playbook.md`.
 
 **Diplomatic Favor:** earned from government tier (+0/1/2/3/4), alliances (+1/t each), suzerainties (+1/t). Spend in World Congress for Diplomatic Victory Points.
 
@@ -294,6 +311,7 @@ WC fires synchronously inside `end_turn()` — register votes **before** calling
 3. `queue_wc_votes(votes='[{"hash": H, "option": 1, "target": 0, "votes": N}]')`
 4. `end_turn()` — handler fires, votes deploy, turn advances
 
+- **Special sessions (emergencies):** `end_turn` stops with "Turn paused: ... SPECIAL SESSION" and the agenda; `get_world_congress` lists each proposal (sender/target ids, allowed vote directions, a WAR warning on hostile emergencies, last session's results marked as not votable). Vote with `vote_special_session(votes='[{"sender": S, "target": T, "votes": N}]', confirm_war=False, submit=True)`: N is signed (+ up/YES, - down/NO), like the game's popup it needs a vote on every eligible proposal (use `[]` only when none is eligible); an up vote on a hostile emergency, or one whose terms can't be confirmed (YES = you join and go to war with the target), is refused unless `confirm_war=True`. It submits, resumes the congress and reports favor spent; then call `end_turn()` again. `queue_wc_votes` does not cover these.
 - `hash`: from `get_world_congress`; `option`: 1=A / 2=B; `target`: player_id resolved to list index at runtime; `votes`: max to spend
 - 1 free vote per resolution (costs nothing — worth casting)
 - Extra votes cost escalating favor; `get_world_congress` shows the actual costs
