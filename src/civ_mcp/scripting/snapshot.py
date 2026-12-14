@@ -383,6 +383,9 @@ class SnapshotStore:
     def _res(self, game_id: str) -> Path:
         return self.base_dir / f"end_turn_result_{_safe(game_id)}.json"
 
+    def _soc(self, game_id: str) -> Path:
+        return self.base_dir / f"reported_societies_{_safe(game_id)}.json"
+
     def save_pre_end_turn(self, game_id: str, snap: dict) -> None:
         _atomic_write(self._pre(game_id), json.dumps(snap))
 
@@ -400,6 +403,16 @@ class SnapshotStore:
         try:
             data = json.loads(self._res(game_id).read_text(encoding="utf-8"))
             return int(data["turn"]), str(data["text"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def save_reported_societies(self, game_id: str, types: set[str]) -> None:
+        _atomic_write(self._soc(game_id), json.dumps({"types": sorted(types)}))
+
+    def load_reported_societies(self, game_id: str) -> set[str] | None:
+        try:
+            data = json.loads(self._soc(game_id).read_text(encoding="utf-8"))
+            return {str(t) for t in data["types"]}
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
@@ -951,18 +964,28 @@ def _hot_zones(cur: dict, civs: dict[Any, dict]) -> list[dict]:
     return zones
 
 
-def _society_wires(cur: dict, prev: dict | None) -> list[dict]:
-    """SOCIETY_DISCOVERED for each society aware now but not in the previous snapshot."""
+def _aware_types(snap: dict | None) -> set[str]:
+    return {
+        r.get("type")
+        for r in (snap or {}).get("societies") or []
+        if r.get("aware") and r.get("type")
+    }
+
+
+def reported_after(cur: dict, reported: set[str] | None) -> set[str] | None:
+    """Society types reported once this report's wires fire; None when there is nothing to save."""
+    if cur.get("societies") is None:
+        return None
+    return (reported or set()) | _aware_types(cur)
+
+
+def _society_wires(cur: dict, reported: set[str]) -> list[dict]:
+    """SOCIETY_DISCOVERED for each aware society not yet reported."""
     rows = cur.get("societies") or []
     member = next((r for r in rows if r.get("member")), None)
-    was = {
-        r.get("type")
-        for r in ((prev or {}).get("societies") or [])
-        if r.get("aware")
-    }
     wires = []
     for r in rows:
-        if not r.get("aware") or r.get("member") or r.get("type") in was:
+        if not r.get("aware") or r.get("member") or r.get("type") in reported:
             continue
         if member is not None:
             msg = f"Discovered {r['name']} (already in {member['name']}, can't join)"
@@ -976,7 +999,12 @@ def _society_wires(cur: dict, prev: dict | None) -> list[dict]:
     return wires
 
 
-def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None) -> dict:
+def build_report(
+    cur: dict,
+    prev: dict | None,
+    end_turn: tuple[int, str] | None,
+    reported_societies: set[str] | None = None,
+) -> dict:
     turn = cur.get("turn")
     civs = _civ_map(cur)
     prev_turn = prev.get("turn") if prev is not None else None
@@ -1016,7 +1044,9 @@ def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None)
         events = end_turn[1]
 
     wires = _tripwires(cur, diff, civs)
-    wires.extend(_society_wires(cur, prev))
+    if reported_societies is None:
+        reported_societies = _aware_types(prev)
+    wires.extend(_society_wires(cur, reported_societies))
     blasts: list[dict] = []
     if have_prev and prev is not None:
         notes = [n.get("type_name", "") for n in cur.get("notifications") or []]

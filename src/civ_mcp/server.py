@@ -625,9 +625,11 @@ async def _logged(
                     if turn_num
                     else get_latest_autosave()
                 )
-                restart_result = await game_launcher.restart_and_load(save)
-                log.info("CONNECTION RECOVERY: %s", restart_result)
                 gs = _get_game(ctx)
+                gs.disarm_diplomacy_watch()
+                restart_result = await game_launcher.restart_and_load(save)
+                gs.disarm_diplomacy_watch()
+                log.info("CONNECTION RECOVERY: %s", restart_result)
                 for rc_attempt in range(30):
                     try:
                         await gs.conn.reconnect()
@@ -1237,8 +1239,8 @@ async def get_unit_promotions(ctx: Context, unit_id: int) -> str:
     Args:
         unit_id: The unit's composite ID (from get_units output)
 
-    Shows promotions filtered by the unit's promotion class.
-    Only units with enough XP will have promotions available.
+    Lists only the promotions the game offers this unit right now (the
+    unit panel's list). Units below the XP threshold get none.
     """
     gs = _get_game(ctx)
 
@@ -1489,6 +1491,24 @@ async def respond_to_trade(ctx: Context, other_player_id: int, accept: bool) -> 
     )
 
 
+def _parse_trade_resources(spec: str) -> list[dict]:
+    """Parse "RESOURCE_X,RESOURCE_Y:10" into deal items; ":N" sets the amount."""
+    items: list[dict] = []
+    for part in (r.strip() for r in spec.split(",") if r.strip()):
+        name, sep, amt = part.partition(":")
+        name = name.strip()
+        amount = 1
+        if sep:
+            amt = amt.strip()
+            if not amt.isascii() or not amt.isdigit() or int(amt) < 1:
+                raise ValueError(
+                    f"Invalid resource amount in {part!r}: use NAME:N with N a whole number of 1 or more"
+                )
+            amount = int(amt)
+        items.append({"type": "RESOURCE", "name": name, "amount": amount, "duration": 30})
+    return items
+
+
 @mcp.tool()
 async def propose_trade(
     ctx: Context,
@@ -1512,12 +1532,13 @@ async def propose_trade(
         other_player_id: The player ID (from get_diplomacy output)
         offer_gold: Lump sum gold to give them
         offer_gold_per_turn: Gold per turn to give them (30-turn duration)
-        offer_resources: Comma-separated resource types to offer, e.g. "RESOURCE_SILK,RESOURCE_TEA"
+        offer_resources: Comma-separated resource types to offer, e.g. "RESOURCE_SILK,RESOURCE_TEA".
+            Strategic resources take an optional amount: "RESOURCE_HORSES:10" (default 1)
         offer_favor: Diplomatic favor to offer
         offer_open_borders: True to offer our open borders
         request_gold: Lump sum gold to request from them
         request_gold_per_turn: Gold per turn to request (30-turn duration)
-        request_resources: Comma-separated resource types to request
+        request_resources: Comma-separated resource types to request, same ":N" amount suffix
         request_favor: Diplomatic favor to request from them
         request_open_borders: True to request their open borders
         joint_war_target: Player ID of a third civ to declare joint war against
@@ -1537,10 +1558,11 @@ async def propose_trade(
         offer_items.append(
             {"type": "GOLD", "amount": offer_gold_per_turn, "duration": 30}
         )
-    for res in (r.strip() for r in offer_resources.split(",") if r.strip()):
-        offer_items.append(
-            {"type": "RESOURCE", "name": res, "amount": 1, "duration": 30}
-        )
+    try:
+        offer_items.extend(_parse_trade_resources(offer_resources))
+        request_resource_items = _parse_trade_resources(request_resources)
+    except ValueError as e:
+        return f"Error: {e}"
     if offer_favor > 0:
         offer_items.append({"type": "FAVOR", "amount": offer_favor})
     if offer_open_borders:
@@ -1551,10 +1573,7 @@ async def propose_trade(
         request_items.append(
             {"type": "GOLD", "amount": request_gold_per_turn, "duration": 30}
         )
-    for res in (r.strip() for r in request_resources.split(",") if r.strip()):
-        request_items.append(
-            {"type": "RESOURCE", "name": res, "amount": 1, "duration": 30}
-        )
+    request_items.extend(request_resource_items)
     if request_favor > 0:
         request_items.append({"type": "FAVOR", "amount": request_favor})
     if request_open_borders:
@@ -1795,7 +1814,9 @@ async def unit_action(
     For move/attack: provide target_x and target_y.
     For trade_route: provide target_x and target_y of destination city.
     For teleport: provide target_x and target_y of destination city. Traders only, must be idle (not on active route).
-    For improve: provide improvement name. Builder must be on the tile.
+    For improve: provide improvement name. Builder must be on the tile. Optional
+        target_x/target_y: if given and the builder is elsewhere, refuses with
+        NOT_AT_TARGET and builds nothing.
     For repair: repairs a pillaged improvement on the builder's current tile. No improvement name needed.
     For remove_improvement: demolishes an intact improvement on the builder's current tile (e.g. to replace a farm with a mine). Costs one charge.
     For activate: activates a Great Person on their matching district.
@@ -1844,7 +1865,7 @@ async def unit_action(
             case "improve":
                 if not improvement:
                     return "Error: improve requires improvement name (e.g. IMPROVEMENT_FARM). To repair a pillaged improvement, use action='repair' instead."
-                return await gs.improve_tile(unit_index, improvement)
+                return await gs.improve_tile(unit_index, improvement, target_x, target_y)
             case "repair":
                 return await gs.repair_improvement(unit_index)
             case "remove_improvement":
@@ -2240,7 +2261,9 @@ async def end_turn(
                     )
 
                     # Step 1: Kill + relaunch + OCR load
+                    gs.disarm_diplomacy_watch()
                     restart_result = await game_launcher.restart_and_load(hang_save)
+                    gs.disarm_diplomacy_watch()
                     log.info("HANG RECOVERY: restart_and_load: %s", restart_result)
 
                     # Step 2: Reconnect
@@ -3205,6 +3228,7 @@ async def kill_game(ctx: Context) -> str:
     Only kills Civ 6 processes. Waits ~10 seconds for Steam to deregister
     so the game can be relaunched cleanly.
     """
+    _get_game(ctx).disarm_diplomacy_watch()
     return await game_launcher.kill_game()
 
 
@@ -3219,6 +3243,7 @@ async def launch_game(ctx: Context) -> str:
     NOTE: FireTuner connection is NOT available at the main menu.
     Only in-game MCP tools work after a save is loaded.
     """
+    _get_game(ctx).disarm_diplomacy_watch()
     return await game_launcher.launch_game()
 
 
@@ -3237,7 +3262,10 @@ async def load_save_from_menu(ctx: Context, save_name: str | None = None) -> str
 
     Requires pyobjc: uv pip install 'civ6-mcp[launcher]'
     """
-    return await game_launcher.load_save_from_menu(save_name)
+    _get_game(ctx).disarm_diplomacy_watch()
+    result = await game_launcher.load_save_from_menu(save_name)
+    _get_game(ctx).disarm_diplomacy_watch()
+    return result
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
@@ -3259,8 +3287,10 @@ async def restart_and_load(ctx: Context, save_name: str | None = None) -> str:
     """
     gs = _get_game(ctx)
     identity_before = gs._game_identity
+    gs.disarm_diplomacy_watch()
 
     result = await game_launcher.restart_and_load(save_name)
+    gs.disarm_diplomacy_watch()
 
     # Reconnect and verify correct game loaded
     conn = gs.conn
@@ -3283,7 +3313,9 @@ async def restart_and_load(ctx: Context, save_name: str | None = None) -> str:
                     identity_before,
                     actual,
                 )
+                gs.disarm_diplomacy_watch()
                 result2 = await game_launcher.restart_and_load(save_name)
+                gs.disarm_diplomacy_watch()
                 for attempt in range(30):
                     try:
                         await conn.reconnect()

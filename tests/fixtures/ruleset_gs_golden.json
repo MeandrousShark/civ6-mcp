@@ -95,19 +95,21 @@
   "OK:FAILED|Alliance proposal sent but status unclear (state=1)"
  ],
  "propose_trade_gold": [
-  "OK:PROPOSED|Trade proposed with Egypt"
+  "CIV|1|Egypt",
+  "SNAP|500|30.0|45|0",
+  "SENT|973875|0"
  ],
  "propose_trade_favor": [
-  "OK:PROPOSED|Trade proposed with Egypt"
+  "CIV|1|Egypt",
+  "SNAP|500|30.0|45|0",
+  "SENT|973875|0"
  ],
  "test_trade_favor": [
   "CIV|1|Egypt",
   "PROPOSED_ITEMS",
   "ITEM|US|GOLD|5|0||",
   "ITEM|US|FAVOR|5|0||",
-  "AI_COUNTER",
-  "ITEM|US|GOLD|5|0||",
-  "ITEM|US|FAVOR|5|0||"
+  "SENT|448834|0"
  ],
  "governors": [
   "STATUS|3|2|1",

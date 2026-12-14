@@ -420,7 +420,10 @@ def apply_standing_orders(
                     res = civ.tool("unit_action", unit_id=uid, action="repair")
                     verb = "repair"
                 else:
-                    res = civ.tool("unit_action", unit_id=uid, action="improve", improvement=imp)
+                    res = civ.tool(
+                        "unit_action", unit_id=uid, action="improve", improvement=imp,
+                        target_x=tx, target_y=ty,
+                    )
                     verb = f"improve {imp}"
             else:
                 res = civ.tool("unit_action", unit_id=uid, action="move", target_x=tx, target_y=ty)

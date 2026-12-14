@@ -90,7 +90,7 @@ def test_hex_distance_odd_r() -> None:
 
     assert _hex_distance(59, 15, 59, 15) == 0
     assert _hex_distance(59, 15, 60, 15) == 1
-    # Odd row 15 is shifted right: its south neighbors are x=59 and x=60
+    # Odd row 15 is shifted right: its north neighbors are x=59 and x=60
     assert _hex_distance(59, 15, 59, 16) == 1
     assert _hex_distance(59, 15, 60, 16) == 1
     assert _hex_distance(59, 15, 58, 16) == 2

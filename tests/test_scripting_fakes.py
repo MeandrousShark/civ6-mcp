@@ -258,6 +258,12 @@ class FakeSnapshotStore:
     def load_end_turn_result(self, game_id):
         return self.end
 
+    def save_reported_societies(self, game_id, types):
+        self.events.append(("reported", game_id, sorted(types)))
+
+    def load_reported_societies(self, game_id):
+        return None
+
 
 def make_snapshot_module(events: list, fail_capture: bool = False) -> SimpleNamespace:
     async def capture(gs):
@@ -266,13 +272,18 @@ def make_snapshot_module(events: list, fail_capture: bool = False) -> SimpleName
             raise RuntimeError("boom")
         return {"turn": gs.turn, "cities": []}
 
-    def build_report(cur, prev, end_turn):
+    def build_report(cur, prev, end_turn, reported_societies=None):
         return {"turn": cur["turn"], "had_prev": prev is not None, "end": end_turn}
+
+    def reported_after(cur, reported):
+        return set(reported or ())
 
     def render(report):
         return f"report turn {report['turn']}"
 
-    return SimpleNamespace(capture=capture, build_report=build_report, render=render)
+    return SimpleNamespace(
+        capture=capture, build_report=build_report, reported_after=reported_after, render=render
+    )
 
 
 def make_dispatcher(tmp_path, **kw) -> tuple[Dispatcher, FakeApp]:

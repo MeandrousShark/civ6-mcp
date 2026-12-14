@@ -778,6 +778,12 @@ class Case:
     reaches: frozenset[str] = field(default_factory=frozenset)
 
 
+_OPEN_SESSION = (
+    "DiplomacyManager.FindOpenSessionID = function() return 5 end\n"
+    "DiplomacyManager.GetSessionInfo = function() return {FromPlayer = Game.GetLocalPlayer()} end\n"
+)
+
+
 def _case(name: str, build: Callable[[], str], *reaches: str) -> Case:
     return Case(name, build, frozenset(reaches))
 
@@ -827,9 +833,19 @@ CASES = [
         "form_alliance",
         lambda: lq.build_form_alliance(3, "RESEARCH"),
     ),
-    _case("propose_trade_gold", lambda: lq.build_propose_trade(1, _GOLD, _GOLD)),
-    _case("propose_trade_favor", lambda: lq.build_propose_trade(1, _FAVOR, _GOLD)),
-    _case("test_trade_favor", lambda: lq.build_test_trade(1, _GOLD, _FAVOR)),
+    # The deal-sending step needs the session the earlier steps opened.
+    _case(
+        "propose_trade_gold",
+        lambda: _OPEN_SESSION + lq.build_propose_trade(1, _GOLD, _GOLD),
+    ),
+    _case(
+        "propose_trade_favor",
+        lambda: _OPEN_SESSION + lq.build_propose_trade(1, _FAVOR, _GOLD),
+    ),
+    _case(
+        "test_trade_favor",
+        lambda: _OPEN_SESSION + lq.build_test_trade(1, _GOLD, _FAVOR),
+    ),
     _case("governors", lq.build_governors_query, "GetGovernors"),
     _case(
         "appoint_governor",

@@ -200,7 +200,8 @@ def test_actions_still_act_under_gathering_storm(name: str) -> None:
 @pytest.mark.parametrize("profile_name", PROFILE_NAMES)
 def test_trade_without_favor_is_never_gated(profile_name: str) -> None:
     lines, calls = run_case("propose_trade_gold", PROFILES[profile_name])
-    assert lines == ["OK:PROPOSED|Trade proposed with Egypt"]
+    assert lines[0] == "CIV|1|Egypt"
+    assert lines[-1].startswith("SENT|")
     assert calls.get("REQUEST")
 
 

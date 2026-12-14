@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+from dataclasses import dataclass
 
 from typing import TYPE_CHECKING
 
 from civ_mcp import lua as lq
 from civ_mcp.city_ref import as_city_id, resolve_city_ref
 from civ_mcp.connection import GameConnection
+from civ_mcp.diplo_log import DiplomacyLogWatch, PendingStatement, describe_pending
 from civ_mcp.run_id import safe_filename_part
 from civ_mcp.nukes import valid as nuke_watch_valid
 from civ_mcp.narrate import (
@@ -30,6 +33,15 @@ if TYPE_CHECKING:
     from civ_mcp.spatial import SpatialTracker
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class QueueRisk:
+    """An AI session queued toward us; ``blocking`` means refuse to end the turn."""
+
+    text: str
+    blocking: bool
+    stuck_reply: bool = False  # an AI statement was queued and never processed
 
 
 class GameState:
@@ -68,6 +80,12 @@ class GameState:
         # One-shot warning from the most recent advisor call, consumed and
         # cleared by the server wrapper.
         self._advisor_budget_warning: str | None = None
+        # Queued-AI-session evidence is only read from what the game logs after this.
+        # Not marked here on purpose: a fresh process has never armed the watch,
+        # so a stuck reply from before an MCP restart is still seen (see
+        # ``_stuck_statements``). Trade calls and loads mark it.
+        self._diplo_log = DiplomacyLogWatch()
+        self._diplo_gen: str | None = None
 
     async def get_game_identity(self) -> tuple[str, int]:
         """Return (civ_type_lower, random_seed) for the current game.
@@ -340,6 +358,19 @@ class GameState:
         lua = lq.build_move_unit(unit_index, target_x, target_y)
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
+        if result.startswith("Error: BLOCKED|"):
+            # Refused before MOVE_TO was sent, so the unit still has its moves
+            reason = "unit did not move - impassable terrain, border, or no path"
+            try:
+                diag_lines = await self.conn.execute_read(
+                    lq.build_unit_position_query(
+                        unit_index, move_target_x=target_x, move_target_y=target_y
+                    )
+                )
+                reason = lq.parse_blocked_diagnostic(diag_lines)
+            except Exception:
+                log.debug("Blocked-move diagnostic read failed", exc_info=True)
+            return f"{result} Reason: {reason}. Unit keeps its moves."
         # Post-move: read actual position from GameCore (move is async in InGame)
         if result.startswith("MOVING_TO") or result.startswith("CAPTURE_MOVE"):
             try:
@@ -366,7 +397,7 @@ class GameState:
                                 dx = now_x - from_x
                                 dy = (
                                     now_y - from_y
-                                )  # positive dy = south (higher Y = south in Civ 6)
+                                )  # positive dy = north (higher Y = north in Civ 6)
                                 result += f"|(moved dx:{dx:+d} dy:{dy:+d})"
                                 tgt_match = re.search(
                                     r"(?:MOVING_TO|CAPTURE_MOVE)\|(\d+),(\d+)", result
@@ -427,6 +458,7 @@ class GameState:
         pre_enemy_hp: int | None = None,
         pre_my_hp: int | None = None,
         origin: tuple[int, int] | None = None,
+        city_target: bool = False,
     ) -> tuple[list[str], bool]:
         """Re-read the target tile until combat shows up, up to ~1s.
 
@@ -444,7 +476,12 @@ class GameState:
                 if lines:
                     followup = lines
                     if _attack_resolved(
-                        followup, local_id, pre_enemy_hp, pre_my_hp, origin
+                        followup,
+                        local_id,
+                        pre_enemy_hp,
+                        pre_my_hp,
+                        origin,
+                        city_target=city_target,
                     ):
                         return followup, True
             except Exception as e:
@@ -486,6 +523,7 @@ class GameState:
             est_dmg = est.est_damage_to_defender if est else None
             local_id = self._local_player_id
 
+            city_target = "target:CITY_CENTER" in result
             followup, resolved = await self._poll_attack_followup(
                 target_x,
                 target_y,
@@ -494,6 +532,7 @@ class GameState:
                 pre_enemy_hp=pre_hp,
                 pre_my_hp=pre_my_hp,
                 origin=origin,
+                city_target=city_target,
             )
 
             try:
@@ -507,12 +546,26 @@ class GameState:
                     for l in followup
                     if l.startswith("UNIT|") and f"owner:{local_id}" not in l
                 ]
-                eliminated = bool(followup) and not enemy_units
+                # An empty city has no units to kill; its garrison is the target
+                eliminated = bool(followup) and not enemy_units and not city_target
 
                 # Build damage report from the real readback or, if combat
                 # never showed up in the poll window, the estimate
                 post_hp = _extract_post_hp(followup, local_id)
                 damage_info = ""
+                owner_info = ""
+                if city_target:
+                    garrison = _extract_city_defense(followup)
+                    post_hp = garrison[2] if garrison else None
+                    owner_before = _extract_city_owner_before(result)
+                    owner_after = _extract_city_owner(followup)
+                    if owner_before is not None and owner_after is not None:
+                        if owner_after == owner_before:
+                            owner_info = f"|city owner unchanged ({owner_after})"
+                        elif owner_after == local_id:
+                            owner_info = f"|CITY CAPTURED (owner {owner_before} -> {owner_after})"
+                        else:
+                            owner_info = f"|CITY OWNER CHANGED ({owner_before} -> {owner_after})"
                 if eliminated and pre_hp is not None:
                     damage_info = f"|damage dealt:{pre_hp} (killed)"
                     followup_str = "Target eliminated"
@@ -540,6 +593,7 @@ class GameState:
                         damage_info += (
                             f"|city walls: {w_hp}/{w_max}, garrison: {g_hp}/{g_max}"
                         )
+                damage_info += owner_info
 
                 result += damage_info + "\n  Post-combat: " + followup_str
             except Exception as e:
@@ -712,8 +766,14 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
-    async def improve_tile(self, unit_index: int, improvement_name: str) -> str:
-        lua = lq.build_improve_tile(unit_index, improvement_name)
+    async def improve_tile(
+        self,
+        unit_index: int,
+        improvement_name: str,
+        target_x: int | None = None,
+        target_y: int | None = None,
+    ) -> str:
+        lua = lq.build_improve_tile(unit_index, improvement_name, target_x, target_y)
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
@@ -1234,14 +1294,11 @@ class GameState:
         offer_items: list[dict],
         request_items: list[dict],
     ) -> str:
-        lua = lq.build_propose_trade(other_player_id, offer_items, request_items)
-        lines = await self.conn.execute_write(lua)
-        result = _action_result(lines)
-        # After CloseSession, the game transitions DiplomacyActionView to
-        # OVERVIEW_MODE (intel screen), which still holds its engine lock.
-        if not result.startswith("Error"):
-            await self._close_diplomacy_view_after(other_player_id)
-        return result
+        from civ_mcp import trade_flow
+
+        return await trade_flow.propose_trade(
+            self, other_player_id, offer_items, request_items
+        )
 
     async def test_trade(
         self,
@@ -1249,13 +1306,140 @@ class GameState:
         offer_items: list[dict],
         request_items: list[dict],
     ) -> str:
-        lua = lq.build_test_trade(other_player_id, offer_items, request_items)
-        lines = await self.conn.execute_write(lua)
-        result = lq.parse_test_trade_response(lines)
-        # The MAKE_DEAL session opens the diplomacy screen too.
-        if not any(l.startswith("ERR:") for l in lines):
-            await self._close_diplomacy_view_after(other_player_id)
-        return narrate_test_trade(result)
+        from civ_mcp import trade_flow
+
+        return await trade_flow.test_trade(
+            self, other_player_id, offer_items, request_items
+        )
+
+    def arm_diplomacy_watch(self, gen: str) -> None:
+        """Start trusting CSV evidence: a trade call is starting in Lua state ``gen``.
+
+        Rows already in the log are ignored; only what the game writes from
+        now on can count, and only while the same Lua state is running.
+        """
+        self._diplo_gen = gen or None
+        self._diplo_log.mark()
+
+    def disarm_diplomacy_watch(self) -> None:
+        """Forget CSV evidence (a game load, restart or launch happened)."""
+        self._diplo_gen = None
+        self._diplo_log.mark()
+
+    async def pending_ai_statements(self) -> list[PendingStatement]:
+        """AI statements toward us that the log shows queued and never processed.
+
+        Current-turn rows only, and only ones that can belong to this game
+        session (see ``_stuck_statements``). [] when the log is unreadable or
+        the check is switched off. Never raises.
+        """
+        if os.environ.get("CIV_MCP_SKIP_DIPLOMACY_QUEUE_CHECK"):
+            return []
+        try:
+            check = lq.parse_diplo_queue_check(
+                await self.conn.execute_write(lq.build_diplo_queue_check())
+            )
+            if check is None:
+                return []
+            return self._stuck_statements(check)
+        except Exception:
+            log.debug("Pending statement check failed", exc_info=True)
+            return []
+
+    def _stuck_statements(self, check: lq.QueueCheck) -> list[PendingStatement]:
+        """Pending AI statements for this check, from the rows that may count.
+
+        Armed (same Lua state as the trade call that marked the log): rows
+        written since the mark. Never marked in this process, but the Lua
+        state already has the trade recorder (so a trade call ran in this
+        game session, maybe from an earlier process): the current turn's rows
+        anywhere in the log. After a load (disarm) nothing earlier counts.
+        """
+        armed = self._diplo_gen is not None and check.gen == self._diplo_gen
+        if armed:
+            return self._diplo_log.pending_ai_statements(check.player, check.turn)
+        if not self._diplo_log.ever_marked and check.gen:
+            return self._diplo_log.pending_ai_statements(
+                check.player, check.turn, whole=True
+            )
+        return []
+
+    async def diplomacy_queue_risk(self) -> QueueRisk | None:
+        """Evidence that an AI diplomacy request or reply is stuck toward us, or None.
+
+        A queued session only counts while none of our sessions is open (it
+        waits behind an open one) and only if it persists for ~2s, since the
+        game promotes a normal queue itself. Never raises;
+        ``CIV_MCP_SKIP_DIPLOMACY_QUEUE_CHECK`` turns it off.
+
+        ``blocking`` means end_turn should refuse. That needs the engine's
+        own HasQueuedSession to say true, or an AI statement the log shows
+        queued and never processed (a reply that stays pending hangs the AI
+        turn, open session or not). Other CSV evidence is only a warning: the
+        log keeps rows across loads and restarts, so it is counted only for
+        rows written since a trade call armed the watch, in the same Lua
+        state, on the current turn.
+        """
+        if os.environ.get("CIV_MCP_SKIP_DIPLOMACY_QUEUE_CHECK"):
+            return None
+        try:
+            check = None
+            csv_rows: list = []
+            stmt_rows: list[PendingStatement] = []
+            for i in range(_QUEUE_SETTLE_POLLS):
+                check = lq.parse_diplo_queue_check(
+                    await self.conn.execute_write(lq.build_diplo_queue_check())
+                )
+                if check is None:
+                    return None
+                armed = self._diplo_gen is not None and check.gen == self._diplo_gen
+                stmt_rows = self._stuck_statements(check)
+                if check.open_sessions > 0 and not stmt_rows:
+                    return None
+                csv_rows = (
+                    self._diplo_log.unprocessed_requests(check.player, check.turn)
+                    if armed and check.open_sessions == 0
+                    else []
+                )
+                if check.queued is not True and not csv_rows and not stmt_rows:
+                    return None
+                if i < _QUEUE_SETTLE_POLLS - 1:
+                    await asyncio.sleep(_QUEUE_SETTLE_S)
+            assert check is not None
+            evidence = []
+            if check.queued is True:
+                evidence.append("DiplomacyManager.HasQueuedSession is true")
+            for row in csv_rows:
+                evidence.append(
+                    f"DiplomacyManager.csv shows an unprocessed {row.statement} "
+                    f"request from player {row.from_player} on turn {row.turn}"
+                )
+            for st in stmt_rows:
+                evidence.append(
+                    f"DiplomacyManager.csv shows player {st.from_player}'s "
+                    f"{st.statement} {st.subtype}/{st.response} statement on turn "
+                    f"{st.turn} was queued and never processed"
+                )
+            if stmt_rows and check.queued is not True and not csv_rows:
+                text = (
+                    "an AI diplomacy reply toward us was queued and never processed "
+                    "and will hang the AI turn (" + "; ".join(evidence) + "). "
+                    "Its diplomacy session was left open on purpose; closing it "
+                    "would orphan the reply. Give the game a moment, answer it in "
+                    "the diplomacy screen, or reload the last autosave before "
+                    "ending the turn"
+                )
+            else:
+                text = (
+                    "an AI diplomacy request is queued toward us and will hang the AI "
+                    "turn (" + "; ".join(evidence) + "); reload the last autosave "
+                    "before ending the turn"
+                )
+            blocking = check.queued is True or bool(stmt_rows)
+            return QueueRisk(text, blocking, bool(stmt_rows))
+        except Exception:
+            log.debug("Queued diplomacy check failed", exc_info=True)
+            return None
 
     async def propose_peace(self, other_player_id: int) -> str:
         lua = lq.build_propose_peace(other_player_id)
@@ -1332,7 +1516,29 @@ class GameState:
     async def assign_governor(self, governor_type: str, city_id: int) -> str:
         lua = lq.build_assign_governor(governor_type, city_id)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        result = _action_result(lines)
+        if not result.startswith("ASSIGNED|"):
+            return result  # error, or NOT_APPOINTED from the Lua check
+        detail = result[len("ASSIGNED|") :]
+        # The request is queued (UI.RequestPlayerOperation), so read the city back
+        state = None
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            check = await self.conn.execute_write(
+                lq.build_assign_governor_check(governor_type, city_id)
+            )
+            state = lq.parse_assigned_to(check)
+            if state is not None and state[0]:
+                return result
+        if state is None:
+            return (
+                f"Error: ASSIGN_UNVERIFIED|Could not read back {detail}. "
+                "Check get_governors before retrying."
+            )
+        return (
+            f"Error: ASSIGN_FAILED|{detail} did not take effect; the game reports "
+            f"the governor's city as {state[1]}. Check get_governors and retry."
+        )
 
     async def promote_governor(self, governor_type: str, promotion_type: str) -> str:
         # Both are also interpolated into the verification Lua below
@@ -1371,7 +1577,7 @@ class GameState:
     async def get_unit_promotions(self, unit_id: int) -> lq.UnitPromotionStatus:
         unit_index = unit_id % 65536
         lua = lq.build_unit_promotions_query(unit_index)
-        lines = await self.conn.execute_read(lua)
+        lines = await self.conn.execute_write(lua)
         return lq.parse_unit_promotions_response(lines)
 
     async def promote_unit(self, unit_id: int, promotion_type: str) -> str:
@@ -2245,13 +2451,21 @@ class GameState:
 
         return await close_diplomacy_view(self.conn)
 
-    async def _wait_session_closed(self, player: int) -> bool:
-        """Poll until our session with ``player`` is gone; True if it closed.
+    async def _await_session_gone(
+        self, player: int, own_only: bool = False, session_id: int | None = None
+    ) -> str:
+        """Poll until our session with ``player`` is gone.
 
+        Returns "closed", "foreign", "pending" or "open". "foreign" means a
+        session with a different id than ``session_id`` is open (the AI
+        replaced ours); it is never closed here. "pending" means an AI reply
+        is queued unprocessed, so no further CloseSession was issued. Only an explicit SESSION_CLOSED counts as
+        closed; an empty or unreadable reply is retried and finally "open".
         CloseSession is applied asynchronously, and one issued in the same
         Lua chunk as RequestSession can be lost (seen live after test_trade).
         If the session is still open after ~1.5s, CloseSession is re-issued
-        once in a fresh call; gives up after ~3s.
+        once in a fresh call (never a session we did not start); gives up
+        after ~3s.
         """
         reclosed = False
         waited = 0.0
@@ -2259,42 +2473,177 @@ class GameState:
             lines = await self.conn.execute_write(
                 lq.build_check_diplomacy_session_state(player)
             )
-            if not any(l.startswith("SESSION_OPEN") for l in lines):
-                return True
+            if any(l == "SESSION_CLOSED" for l in lines):
+                return "closed"
+            open_line = next((l for l in lines if l.startswith("SESSION_OPEN|")), "")
+            parts = open_line.split("|")
+            if session_id is not None and len(parts) > 1 and parts[1].lstrip("-").isdigit():
+                if int(parts[1]) != session_id:
+                    return "foreign"
             if waited >= _SESSION_WAIT_S:
-                return False
+                return "open"
             if not reclosed and waited >= _SESSION_RECLOSE_S:
                 reclosed = True
+                # A reply that arrived while the close was settling must not
+                # be orphaned by a second CloseSession.
+                if await self.pending_ai_statements():
+                    return "pending"
                 log.info("Session with player %d still open; re-issuing CloseSession", player)
-                await self.conn.execute_write(lq.build_war_close_session(player))
+                # Ownership and id are checked in the same chunk as the close.
+                await self.conn.execute_write(
+                    lq.build_close_own_session(player, session_id)
+                )
             await asyncio.sleep(_SESSION_POLL_S)
             waited += _SESSION_POLL_S
 
-    async def _close_diplomacy_view_after(self, player: int, delay: float = 0.3) -> None:
+    async def _wait_session_closed(
+        self, player: int, own_only: bool = False, session_id: int | None = None
+    ) -> bool:
+        """True once our session with ``player`` is verifiably gone."""
+        return await self._await_session_gone(player, own_only, session_id) == "closed"
+
+    async def _finish_trade_session(
+        self, player: int, close_view: bool = True, session_id: int | None = None
+    ) -> str | None:
+        """Guarantee a trade call leaves no session or working deal behind.
+
+        Waits for our session to close (re-issuing CloseSession for it only),
+        clears our outgoing working deal (retried a few times, inline), and
+        checks the session once more. Returns None when both are verified,
+        otherwise a warning that says what is left and whether anything will
+        retry. A session of the AI's that replaced ours is left alone, with
+        no deal clear and no view close. A queued, unprocessed AI reply is
+        re-checked before every close retry, deal clear and view close; when
+        one shows up nothing more is touched. Never raises.
+        """
+        session_gone = False
+        try:
+            state = "open"
+            for _ in range(2):
+                state = await self._await_session_gone(player, True, session_id)
+                if state != "open":
+                    break
+            session_gone = state == "closed"
+            if state == "pending":
+                return await self._pending_reply_warning(player)
+            if state == "foreign":
+                log.warning("A session from player %d replaced ours; left open", player)
+                return _TRADE_FOREIGN_WARNING.format(player)
+            if state != "closed":
+                log.error(
+                    "Trade session with player %d could not be closed; "
+                    "end_turn will retry",
+                    player,
+                )
+                return _TRADE_SESSION_WARNING.format(player)
+            cleared = False
+            for attempt in range(_CLEAR_ATTEMPTS):
+                if await self.pending_ai_statements():
+                    return await self._pending_reply_warning(player)
+                try:
+                    lines = await self.conn.execute_write(
+                        lq.build_clear_trade_deal(player)
+                    )
+                except Exception:
+                    log.warning("Working deal clear call failed", exc_info=True)
+                    lines = []
+                if any(l == "TRADE_CLEANED|CLOSED" for l in lines):
+                    cleared = True
+                    break
+                if any(l == "TRADE_CLEANED|OPEN" for l in lines):
+                    return _TRADE_FOREIGN_WARNING.format(player)
+                await asyncio.sleep(_SESSION_POLL_S)
+            if not cleared:
+                log.error("Working deal with player %d could not be cleared", player)
+                return _TRADE_CLEAR_WARNING.format(player)
+            if close_view:
+                if await self.pending_ai_statements():
+                    return await self._pending_reply_warning(player)
+                return await self._close_diplomacy_view_after(
+                    player, session_id=session_id
+                )
+            return None
+        except Exception:
+            log.warning("Trade session cleanup failed", exc_info=True)
+            warn = _TRADE_CLEAR_WARNING if session_gone else _TRADE_SESSION_WARNING
+            return warn.format(player)
+
+    async def close_own_sessions(self) -> list[int]:
+        """Close diplomacy sessions we opened and verify they are gone.
+
+        AI-initiated sessions are left alone, and nothing is closed while an AI
+        statement is still queued unprocessed (closing would orphan it).
+        Returns the players whose session we closed; never raises. The scan
+        only lists the sessions; each close is its own call, preceded by a
+        fresh check for a queued AI reply, and the sweep stops at the first one.
+        """
+        if await self.pending_ai_statements():
+            log.warning("Own session sweep skipped: an AI statement is still pending")
+            return []
+        try:
+            lines = await self.conn.execute_write(lq.build_list_own_sessions())
+        except Exception:
+            log.warning("Own diplomacy session scan failed", exc_info=True)
+            return []
+        found = [
+            (int(parts[1]), int(parts[2]) if parts[2].lstrip("-").isdigit() else None)
+            for parts in (l.split("|") for l in lines if l.startswith("OWN_SESSION|"))
+            if len(parts) > 2 and parts[1].isdigit()
+        ]
+        closed: list[int] = []
+        for player, sid in found:
+            if await self.pending_ai_statements():
+                log.warning("Own session sweep stopped: an AI statement is pending")
+                break
+            log.warning("Closing leftover diplomacy session with player %d", player)
+            try:
+                await self.conn.execute_write(lq.build_close_own_session(player, sid))
+            except Exception:
+                log.warning("Own session close call failed", exc_info=True)
+                continue
+            closed.append(player)
+            result = await self._finish_trade_session(player, close_view=False)
+            if result is not None and result.startswith(_PENDING_WARNING_PREFIX):
+                break
+        return closed
+
+    async def _pending_reply_warning(self, player: int) -> str:
+        rows = await self.pending_ai_statements()
+        return _TRADE_PENDING_WARNING.format(player, describe_pending(rows))
+
+    async def _close_diplomacy_view_after(
+        self, player: int, delay: float = 0.3, session_id: int | None = None
+    ) -> str | None:
         """Close the diplomacy screen after a scripted session, never raising.
 
         Waits for the session with ``player`` to actually end, then gives the
         view a frame or so to react before closing it. Skipped while end_turn
         is in flight: AI turns are processing, and the AI-initiated sessions
-        answered then close their own view.
+        answered then close their own view. A queued AI reply is checked again
+        right before the close (it may arrive during the wait or the delay);
+        the view is then left up and the pending-reply warning is returned.
         """
         if self._pending_end_turn:
-            return
+            return None
         try:
-            if not await self._wait_session_closed(player):
+            if not await self._wait_session_closed(player, session_id=session_id):
                 log.warning(
                     "Diplomacy session with player %d still open after %.1fs; "
                     "diplomacy view left as is",
                     player,
                     _SESSION_WAIT_S,
                 )
-                return
+                return None
             if delay > 0:
                 await asyncio.sleep(delay)
+            if await self.pending_ai_statements():
+                log.warning("Diplomacy view left up: an AI reply is pending")
+                return await self._pending_reply_warning(player)
             result = await self.close_diplomacy_view()
             log_diplomacy_view_close(result, "after scripted session")
         except Exception:
             log.debug("Diplomacy view close failed", exc_info=True)
+        return None
 
     async def dismiss_popup(self, close_diplomacy: bool | None = None) -> str:
         """Dismiss any blocking popup or UI overlay.
@@ -2322,6 +2671,7 @@ class GameState:
         result = await load_save(self.conn, save_index)
         if not result.startswith(("Error", "ERR", "FAILED")):
             self._record_save_load(f"index:{save_index}")
+            self.disarm_diplomacy_watch()
         return result
 
     async def load_game_save(self, save_name: str) -> str:
@@ -2331,6 +2681,7 @@ class GameState:
         result = await load_game_save(self.conn, save_name)
         if not result.startswith(("Error", "ERR", "FAILED")):
             self._record_save_load(save_name)
+            self.disarm_diplomacy_watch()
         return result
 
     def _record_save_load(self, save_name: str) -> None:
@@ -2351,9 +2702,33 @@ class GameState:
         return await execute_lua(self.conn, code, context)
 
 
+_TRADE_SESSION_WARNING = (
+    "\nWARNING: the diplomacy session with player {} could not be closed; "
+    "end_turn will try again before ending the turn."
+)
+_TRADE_CLEAR_WARNING = (
+    "\nWARNING: the session with player {} is closed but our leftover working deal "
+    "could not be cleared. Nothing retries this automatically; it is normally "
+    "harmless, and the next trade call clears it before building its own."
+)
+_PENDING_WARNING_PREFIX = "\nWARNING: an AI reply"
+_TRADE_PENDING_WARNING = (
+    "\nWARNING: an AI reply is still queued unprocessed in the game ({1}). The "
+    "session with player {0} and our working deal were left as they are, because "
+    "closing or clearing now would orphan the reply and hang the AI turn. end_turn "
+    "will refuse until it clears: wait a moment, answer it in the diplomacy "
+    "screen, or reload the last autosave."
+)
+_TRADE_FOREIGN_WARNING = (
+    "\nWARNING: a diplomacy session started by player {} replaced ours during the "
+    "trade. It was left open and untouched; answer it with get_pending_diplomacy."
+)
+_CLEAR_ATTEMPTS = 3
 _SESSION_POLL_S = 0.25
 _SESSION_RECLOSE_S = 1.5
 _SESSION_WAIT_S = 3.0
+_QUEUE_SETTLE_POLLS = 6
+_QUEUE_SETTLE_S = 0.4
 
 _DAV_WARN_PREFIXES = ("SESSION_CHECK_FAILED", "UNKNOWN", "NOT_CLOSED", "ERROR")
 
@@ -2452,6 +2827,8 @@ def _attack_resolved(
     pre_enemy_hp: int | None,
     pre_my_hp: int | None,
     origin: tuple[int, int] | None,
+    *,
+    city_target: bool = False,
 ) -> bool:
     """True once the followup shows the combat's effect."""
     attacker = _parse_attacker(followup)
@@ -2463,6 +2840,14 @@ def _attack_resolved(
             origin is not None and pos != origin
         ):
             return True
+    if city_target:
+        # An empty city has no units, so the garrison HP moving is the result
+        garrison = _extract_city_defense(followup)
+        return (
+            garrison is not None
+            and pre_enemy_hp is not None
+            and garrison[2] != pre_enemy_hp
+        )
     enemy_units = [
         l
         for l in followup
@@ -2585,6 +2970,23 @@ def _extract_post_hp(followup_lines: list[str], attacker_owner: int = 0) -> int 
                 except ValueError:
                     pass
     return None
+
+
+def _extract_city_owner(followup_lines: list[str]) -> int | None:
+    """Owner of the city on the target tile, from a CITY_OWNER|N followup line."""
+    for line in followup_lines:
+        if line.startswith("CITY_OWNER|"):
+            try:
+                return int(line.split("|")[1])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def _extract_city_owner_before(result: str) -> int | None:
+    """Pre-attack city owner from the attack result's city_owner:N tag."""
+    m = re.search(r"city_owner:(\d+)", result)
+    return int(m.group(1)) if m else None
 
 
 def _extract_city_defense(

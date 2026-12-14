@@ -76,6 +76,7 @@ for i, u in Players[id]:GetUnits():Members() do
         if u:GetMovesRemaining() > 0 and (cs > 0 or rs > 0) then
             local rng = (rs > 0) and (entry and entry.Range or 1) or 1
             local tgtList = {}
+            local vis = PlayersVisibility[id]
             for dy = -rng, rng do
                 for dx = -rng, rng do
                     local tx, ty = x + dx, y + dy
@@ -96,7 +97,8 @@ for i, u in Players[id]:GetUnits():Members() do
                                         lp[UnitOperationTypes.PARAM_Y] = ty
                                         losOK = UnitManager.CanStartOperation(u, UnitOperationTypes.RANGE_ATTACK, nil, lp)
                                     end
-                                    if losOK then
+                                    -- Only tiles we can see now (fog can list units that moved on)
+                                    if losOK and vis:IsVisible(tx, ty) then
                                         local eInfo = GameInfo.Units[other:GetType()]
                                         local eName = eInfo and eInfo.UnitType or "UNKNOWN"
                                         local eHP = other:GetMaxDamage() - other:GetDamage()
@@ -239,6 +241,14 @@ if tgtUnits then
 end
 if hasHostile then
     params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
+else
+    -- Unreachable tiles (mountains, closed borders) still zero the unit's moves when MOVE_TO is sent
+    local tgtPlot = Map.GetPlot({target_x}, {target_y})
+    local mvPath = tgtPlot and UnitManager.GetMoveToPath(unit, tgtPlot:GetIndex()) or nil
+    local lastPlot = (mvPath and #mvPath > 0) and Map.GetPlotByIndex(mvPath[#mvPath]) or nil
+    if lastPlot == nil or lastPlot:GetX() ~= {target_x} or lastPlot:GetY() ~= {target_y} then
+        {_bail(f"ERR:BLOCKED|No path to ({target_x},{target_y}) this turn. No order was given.")}
+    end
 end
 UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params)
 local tag = hasHostile and "OK:CAPTURE_MOVE|" or "OK:MOVING_TO|"
@@ -265,6 +275,9 @@ def build_unit_position_query(
 pcall(function()
     local plot = Map.GetPlot({move_target_x}, {move_target_y})
     if not plot then print("DIAG|UNKNOWN|tile does not exist"); return end
+    -- Religious units (ReligiousStrength > 0) get no Open Borders hint
+    local uInfo = u and GameInfo.Units[u:GetType()]
+    local religious = uInfo ~= nil and (uInfo.ReligiousStrength or 0) > 0
     if plot:IsWater() then
         local hasShip = false
         pcall(function()
@@ -280,23 +293,25 @@ pcall(function()
     else
         local owner = plot:GetOwner()
         if owner >= 0 and owner ~= me then
+            local civName = "player " .. owner
+            pcall(function()
+                local cfg = PlayerConfigurations[owner]
+                civName = cfg and Locale.Lookup(cfg:GetCivilizationShortDescription()) or civName
+            end)
             local atWar = false
             pcall(function() atWar = Players[me]:GetDiplomacy():IsAtWarWith(owner) end)
-            if atWar then
+            local isMajor = true
+            pcall(function() isMajor = Players[owner]:IsMajor() end)
+            if plot:IsCity() then
+                print("DIAG|CITY_CENTER|target is " .. civName .. "'s city center; move to an adjacent tile instead")
+            elseif atWar then
                 print("DIAG|UNKNOWN|tile is enemy territory but movement still blocked - check path")
+            elseif religious then
+                print("DIAG|UNKNOWN|foreign territory (" .. civName .. ") - religious units need no Open Borders; check the path")
+            elseif isMajor then
+                print("DIAG|BORDER|foreign territory (" .. civName .. ") - need Open Borders via propose_trade")
             else
-                local civName = "player " .. owner
-                pcall(function()
-                    local cfg = PlayerConfigurations[owner]
-                    civName = cfg and Locale.Lookup(cfg:GetCivilizationShortDescription()) or civName
-                end)
-                local isMajor = true
-                pcall(function() isMajor = Players[owner]:IsMajor() end)
-                if isMajor then
-                    print("DIAG|BORDER|foreign territory (" .. civName .. ") - need Open Borders via propose_trade")
-                else
-                    print("DIAG|BORDER_CS|city-state territory (" .. civName .. ") - need suzerainty or Open Borders")
-                end
+                print("DIAG|BORDER_CS|city-state territory (" .. civName .. ") - need suzerainty or Open Borders")
             end
         else
             print("DIAG|UNKNOWN|tile appears passable - path may be blocked by intermediate tiles")
@@ -310,6 +325,85 @@ local u = Players[me]:GetUnits():FindID({unit_index})
 if u then print("POS|" .. u:GetX() .. "|" .. u:GetY()) else print("POS|GONE") end
 {diag_block}print("{SENTINEL}")
 """
+
+
+def _melee_approach_check(target_x: int, target_y: int) -> str:
+    """InGame Lua: a melee unit that isn't next to its target may only go in if a tile
+    beside the target is reached this turn with a move to spare.
+
+    Entering an enemy zone of control or crossing a river ends movement, so those
+    paths fail. Step costs follow the [mv:N] estimate in lua/map.py (approximate;
+    the engine doesn't expose step costs). Skipped when the build has no
+    UnitManager.GetMoveToPath.
+    """
+    tx = lua_int(target_x, "target_x")
+    ty = lua_int(target_y, "target_y")
+    return f"""
+if UnitManager.GetMoveToPath then
+    local function civmcpZocAt(p)
+        for d = 0, 5 do
+            local n = Map.GetAdjacentPlot(p:GetX(), p:GetY(), d)
+            local us = n and Map.GetUnitsAt(n:GetX(), n:GetY())
+            if us then
+                for other in us:Units() do
+                    local oi = GameInfo.Units[other:GetType()]
+                    if other:GetOwner() ~= me and oi and oi.ZoneOfControl then return true end
+                end
+            end
+        end
+        return false
+    end
+    local function civmcpStepCost(p)
+        local routeType = -1
+        pcall(function() routeType = p:GetRouteType() end)
+        if routeType >= 0 then return 1 end
+        local c = p:IsHills() and 2 or 1
+        local f = p:GetFeatureType()
+        if f >= 0 and GameInfo.Features[f] and GameInfo.Features[f].MovementChange then
+            c = c + math.max(0, GameInfo.Features[f].MovementChange)
+        end
+        return c
+    end
+    local adjacentNow = false
+    for d = 0, 5 do
+        local ap = Map.GetAdjacentPlot(ux, uy, d)
+        if ap and ap:GetX() == {tx} and ap:GetY() == {ty} then adjacentNow = true end
+    end
+    if not adjacentNow then
+        local movesLeft = unit:GetMovesRemaining()
+        local found = false
+        local nGoals, nZoc = 0, 0
+        for d = 0, 5 do
+            local goal = Map.GetAdjacentPlot({tx}, {ty}, d)
+            if goal and not goal:IsWater() and not goal:IsMountain() then
+                nGoals = nGoals + 1
+                if civmcpZocAt(goal) then nZoc = nZoc + 1 end
+                local path = UnitManager.GetMoveToPath(unit, goal:GetIndex())
+                if path and #path > 0 then
+                    local ok, cost, prev = true, 0, Map.GetPlot(ux, uy)
+                    for _, pIdx in ipairs(path) do
+                        local step = Map.GetPlotByIndex(pIdx)
+                        if step == nil or prev:IsRiverCrossingToPlot(step) or civmcpZocAt(step) then
+                            ok = false
+                            break
+                        end
+                        cost = cost + civmcpStepCost(step)
+                        prev = step
+                    end
+                    if ok and prev:GetX() == goal:GetX() and prev:GetY() == goal:GetY() and cost <= movesLeft - 1 then
+                        found = true
+                    end
+                end
+            end
+        end
+        if not found and nGoals > 0 and nZoc == nGoals then
+            {_bail_lua(f'"ERR:NOT_REACHABLE|Target at ({tx},{ty}) is " .. dist .. " tiles away; every tile next to the target is in enemy zone of control; start the turn adjacent. Unit keeps its moves."')}
+        end
+        if not found then
+            {_bail_lua(f'"ERR:NOT_REACHABLE|Target at ({tx},{ty}) is " .. dist .. " tiles away; no tile next to it is reachable this turn with a move to spare (enemy zone of control, river crossings and terrain cost count). Unit keeps its moves."')}
+        end
+    end
+end"""
 
 
 def build_attack_unit(unit_index: int, target_x: int, target_y: int) -> str:
@@ -341,11 +435,35 @@ if tgtUnits then
     end
     if enemy == nil and fallback then enemy = fallback; enemyName = fallbackName end
 end
+-- Empty enemy city center: its garrison is the target (ranged, or melee from an adjacent tile)
+local cityTarget = false
+local cityOwner = -1
+local cityObj = nil
+local garDistrict = nil
 if enemy == nil then
-    {_bail(f"ERR:NO_ENEMY|No hostile unit at ({target_x},{target_y})")}
+    local tplot = Map.GetPlot({target_x}, {target_y})
+    if tplot and tplot:IsCity() and tplot:GetOwner() >= 0 and tplot:GetOwner() ~= me then
+        cityOwner = tplot:GetOwner()
+        pcall(function()
+            for _, c in Players[cityOwner]:GetCities():Members() do
+                if c:GetX() == {target_x} and c:GetY() == {target_y} then cityObj = c end
+            end
+        end)
+        if cityObj then
+            local ccIdx = GameInfo.Districts["DISTRICT_CITY_CENTER"].Index
+            for _, d in cityObj:GetDistricts():Members() do
+                if d:GetType() == ccIdx then garDistrict = d; break end
+            end
+        end
+    end
+    if garDistrict == nil then
+        {_bail(f"ERR:NO_ENEMY|No hostile unit at ({target_x},{target_y})")}
+    end
+    cityTarget = true
+    enemyName = "CITY_CENTER (" .. Locale.Lookup(cityObj:GetName()) .. ")"
 end
 -- Check diplomatic status — can only attack units you're at war with (barbarians always attackable)
-local enemyOwner = enemy:GetOwner()
+local enemyOwner = cityTarget and cityOwner or enemy:GetOwner()
 if enemyOwner ~= 63 then
     local pDiplo = Players[me]:GetDiplomacy()
     if not pDiplo:IsAtWarWith(enemyOwner) then
@@ -354,8 +472,15 @@ if enemyOwner ~= 63 then
         {_bail_lua('"ERR:NOT_AT_WAR|Cannot attack " .. enemyName .. " — you are at peace with " .. ownerName .. ". Declare war first or target a different unit."')}
     end
 end
-local enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
-local enemyMaxHP = enemy:GetMaxDamage()
+local enemyHP, enemyMaxHP
+if cityTarget then
+    enemyMaxHP = garDistrict:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON)
+    enemyHP = enemyMaxHP - garDistrict:GetDamage(DefenseTypes.DISTRICT_GARRISON)
+else
+    enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
+    enemyMaxHP = enemy:GetMaxDamage()
+end
+local cityTag = cityTarget and ("|city_owner:" .. cityOwner) or ""
 local myHP = unit:GetMaxDamage() - unit:GetDamage()
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = {target_x}
@@ -380,7 +505,7 @@ if isRanged then
     local canRanged = UnitManager.CanStartOperation(unit, UnitOperationTypes.RANGE_ATTACK, nil, losParams)
     if canRanged then
         UnitManager.RequestOperation(unit, UnitOperationTypes.RANGE_ATTACK, params)
-        print("OK:RANGE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. "|from:" .. ux .. "," .. uy)
+        print("OK:RANGE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. "|from:" .. ux .. "," .. uy .. cityTag)
         print("{SENTINEL}"); return
     elseif dist <= 1 then
         -- Ranged failed at melee range: fall through to melee attack below
@@ -397,7 +522,7 @@ if isAir then
         {_bail_lua('"ERR:OUT_OF_RANGE|Target at distance " .. dist .. " but air range is " .. rng .. ". Rebase closer first."')}
     end
     UnitManager.RequestOperation(unit, UnitOperationTypes.AIR_ATTACK, params)
-    print("OK:AIR_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|bomber HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. "|from:" .. ux .. "," .. uy)
+    print("OK:AIR_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|bomber HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. "|from:" .. ux .. "," .. uy .. cityTag)
 else
     -- Melee: let CanStartOperation be the authority on adjacency/validity.
     -- Map.GetPlotDistance can misreport distance on offset hex grids, so we
@@ -412,6 +537,7 @@ else
     if unit:HasMovedIntoZOC() then
         {_bail_lua('"ERR:ZOC|Unit entered Zone of Control this turn — cannot attack until next turn. End turn and attack from current position next turn."')}
     end
+    {_melee_approach_check(target_x, target_y)}
     params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
     if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, params) then
         {_bail_lua('"ERR:ATTACK_BLOCKED|Cannot attack " .. enemyName .. " at ({target_x},{target_y}) (map dist=" .. dist .. "). Unit not adjacent or blocked by popup/diplomacy."')}
@@ -430,7 +556,7 @@ else
     -- the post-combat values stay "?" here and are filled in by the caller.
     local report = "OK:MELEE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})"
     report = report .. "|enemy HP:" .. enemyHP .. " -> ?/" .. enemyMaxHP
-    report = report .. "|your HP:" .. myHP .. " -> ? CS:" .. myCS .. "|from:" .. newX .. "," .. newY
+    report = report .. "|your HP:" .. myHP .. " -> ? CS:" .. myCS .. "|from:" .. newX .. "," .. newY .. cityTag
     print(report)
 end
 print("{SENTINEL}")
@@ -478,6 +604,7 @@ for i = 0, 63 do
         pcall(function()
             for _, c in Players[i]:GetCities():Members() do
                 if c:GetX() == {target_x} and c:GetY() == {target_y} then
+                    print("CITY_OWNER|" .. i)
                     local ccIdx = GameInfo.Districts["DISTRICT_CITY_CENTER"].Index
                     for _, d in c:GetDistricts():Members() do
                         if d:GetType() == ccIdx then
@@ -1140,14 +1267,29 @@ print("{SENTINEL}")
 """
 
 
-def build_improve_tile(unit_index: int, improvement_name: str) -> str:
+def build_improve_tile(
+    unit_index: int,
+    improvement_name: str,
+    target_x: int | None = None,
+    target_y: int | None = None,
+) -> str:
     """Build an improvement with a builder unit (InGame context).
 
     improvement_name is e.g. IMPROVEMENT_FARM, IMPROVEMENT_MINE, etc.
+    With target_x/target_y the builder must already stand on that tile,
+    otherwise nothing is built (NOT_AT_TARGET).
     """
     lua_ident(improvement_name, "improvement")
+    target_check = ""
+    if target_x is not None and target_y is not None:
+        tx = lua_int(target_x, "target_x")
+        ty = lua_int(target_y, "target_y")
+        target_check = f"""
+if unit:GetX() ~= {tx} or unit:GetY() ~= {ty} then
+    {_bail_lua(f'"ERR:NOT_AT_TARGET|Builder is at (" .. unit:GetX() .. "," .. unit:GetY() .. "), not ({tx},{ty}); improve skipped"')}
+end"""
     return f"""
-{_lua_get_unit(unit_index)}
+{_lua_get_unit(unit_index)}{target_check}
 local imp = GameInfo.Improvements["{improvement_name}"]
 if imp == nil then
     -- Feature removals (IMPROVEMENT_REMOVE_*) may not be in Improvements table.

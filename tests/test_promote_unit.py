@@ -8,7 +8,8 @@ import pytest
 
 import civ_mcp.lua as lq
 from civ_mcp.game_state import GameState
-from civ_mcp.lua.governance import build_promote_unit
+from civ_mcp.lua.governance import build_promote_unit, build_unit_promotions_query
+from civ_mcp.narrate import narrate_unit_promotions
 
 
 def test_promote_heals_by_game_parameter_not_to_full():
@@ -63,6 +64,9 @@ UnitManager = {
     CanStartCommand = function(u, cmd, test, results)
         return true, {promos = OFFERED}
     end,
+    GetCommandTargets = function(u, cmd)
+        return {promos = TARGETS}
+    end,
     RequestCommand = function(u, cmd, params)
         REQUESTS[#REQUESTS + 1] = {cmd = cmd, value = params.ptype}
     end,
@@ -70,12 +74,12 @@ UnitManager = {
 """
 
 
-def _run(offered: str, has: str = "{}"):
+def _run(offered: str, has: str = "{}", targets: str = "{}"):
     lupa = pytest.importorskip("lupa.lua51")
     lua = lupa.LuaRuntime(unpack_returned_tuples=True)
     lines: list[str] = []
     lua.globals().print = lambda *v: lines.append("\t".join(str(x) for x in v))
-    lua.execute(f"OFFERED = {offered} HAS = {has}")
+    lua.execute(f"OFFERED = {offered} TARGETS = {targets} HAS = {has}")
     lua.execute(FAKE)
     lua.execute(build_promote_unit(3, "PROMOTION_TORTOISE"))
     return lua, lines
@@ -185,3 +189,164 @@ def test_parsers():
         30,
         0,
     )
+
+
+# ---------------------------------------------------------------------------
+# Promotion listing under lupa: the same offer list promote_unit uses
+# ---------------------------------------------------------------------------
+
+LIST_FAKE = r"""
+CALLS = {can = 0, targets = 0}
+local function each(list)
+    local i = 0
+    return function()
+        i = i + 1
+        return list[i]
+    end
+end
+local rows = {
+    {UnitPromotionType = "PROMOTION_RANGER", Index = 4, Hash = 1004, Name = "Ranger", Description = "Ranger desc", PromotionClass = "PROMOTION_CLASS_RECON"},
+    {UnitPromotionType = "PROMOTION_ALPINE", Index = 5, Hash = 1005, Name = "Alpine", Description = "Alpine desc", PromotionClass = "PROMOTION_CLASS_RECON"},
+    {UnitPromotionType = "PROMOTION_TORTOISE", Index = 6, Hash = 1006, Name = "Tortoise", Description = "Tortoise desc", PromotionClass = "PROMOTION_CLASS_MELEE"},
+}
+GameInfo = {
+    UnitPromotions = setmetatable({}, {__call = function() return each(rows) end}),
+    Units = {[7] = {UnitType = "UNIT_SCOUT", PromotionClass = "PROMOTION_CLASS_RECON"}},
+}
+for _, r in ipairs(rows) do
+    GameInfo.UnitPromotions[r.UnitPromotionType] = r
+    GameInfo.UnitPromotions[r.Index] = r
+end
+Locale = {Lookup = function(s) return s end}
+Game = {GetLocalPlayer = function() return 0 end}
+UnitCommandTypes = {PROMOTE = 77, PARAM_PROMOTION_TYPE = "ptype"}
+UnitCommandResults = {PROMOTIONS = "promos"}
+local exp = {
+    HasPromotion = function(self, i) return HAS[i] == true end,
+    GetLevel = function() return 1 end,
+    GetExperiencePoints = function() return XP end,
+    GetExperienceForNextLevel = function() return 15 end,
+}
+local unit = {
+    GetX = function() return 5 end,
+    GetID = function() return 3997715 end,
+    GetType = function() return 7 end,
+    GetExperience = function() return exp end,
+    GetDamage = function() return 0 end,
+}
+UnitManager = {
+    GetUnit = function() return unit end,
+    CanStartCommand = function()
+        CALLS.can = CALLS.can + 1
+        return true, {promos = OFFERED}
+    end,
+    GetCommandTargets = function()
+        CALLS.targets = CALLS.targets + 1
+        return {promos = TARGETS}
+    end,
+}
+"""
+
+
+def _list(offered: str = "{}", targets: str = "{}", has: str = "{}", xp: int = 15):
+    lupa = pytest.importorskip("lupa.lua51")
+    lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+    lines: list[str] = []
+    lua.globals().print = lambda *v: lines.append("\t".join(str(x) for x in v))
+    lua.execute(f"OFFERED = {offered} TARGETS = {targets} HAS = {has} XP = {xp}")
+    lua.execute(LIST_FAKE)
+    lua.execute(build_unit_promotions_query(3))
+    return lua, lines
+
+
+def _promo_types(lines: list[str]) -> list[str]:
+    return [line.split("|")[1] for line in lines if line.startswith("PROMO|")]
+
+
+def test_listing_shows_only_what_the_game_offers():
+    lua, lines = _list(offered="{5}")
+    assert _promo_types(lines) == ["PROMOTION_ALPINE"]
+    assert "XP|15|15|0" in lines
+    assert lua.eval("CALLS.can") == 1
+
+
+def test_listing_with_nothing_offered_at_threshold():
+    _, lines = _list(offered="{}")
+    assert _promo_types(lines) == []
+    status = lq.parse_unit_promotions_response(lines)
+    assert (status.xp, status.xp_needed, status.promotions) == (15, 15, [])
+    assert "offers no promotion" in narrate_unit_promotions(status)
+
+
+def test_listing_below_threshold_does_not_ask_the_game():
+    lua, lines = _list(offered="{5}", xp=5)
+    assert _promo_types(lines) == []
+    assert "XP|5|15|0" in lines
+    assert lua.eval("CALLS.can") == 0
+
+
+def test_listing_hides_promotions_the_unit_already_has():
+    _, lines = _list(offered="{5}", has="{[5] = true}")
+    assert _promo_types(lines) == []
+
+
+def test_listing_falls_back_to_command_targets_when_the_list_is_empty():
+    lua, lines = _list(offered="{}", targets="{4}")
+    assert _promo_types(lines) == ["PROMOTION_RANGER"]
+    assert lua.eval("CALLS.targets") == 1
+
+
+def test_listing_ignores_command_targets_when_the_game_lists_promotions():
+    lua, lines = _list(offered="{5}", targets="{4}")
+    assert _promo_types(lines) == ["PROMOTION_ALPINE"]
+    assert lua.eval("CALLS.targets") == 0
+
+
+def test_listing_reads_the_unit_in_ingame_context():
+    src = build_unit_promotions_query(3)
+    assert "UnitManager.GetUnit(me, 3)" in src
+    assert "FindID" not in src
+    assert "CanPromote" not in src
+
+
+def test_promote_uses_command_targets_when_the_list_is_empty():
+    lua, lines = _run("{}", targets="{4}")
+    assert lines[0] == "OK:PROMOTE_REQUESTED|1|15|false|30|Tortoise"
+    assert lua.eval("REQUESTS[1].value") == 4
+
+
+def test_promote_with_nothing_offered_says_so():
+    _, lines = _run("{}")
+    assert lines[0] == (
+        "ERR:CANNOT_PROMOTE|PROMOTION_TORTOISE is not offered by the game. Offered: none"
+    )
+
+
+def test_get_unit_promotions_reads_the_offer_list_in_ingame_context():
+    conn = FakeConn(
+        ["UNIT|3|19|UNIT_SCOUT", "XP|15|15|0", "PROMO|PROMOTION_ALPINE|Alpine|desc"],
+        [],
+    )
+    status = asyncio.run(GameState(conn).get_unit_promotions(3997715))  # type: ignore[arg-type]
+    assert conn.reads == []
+    assert [p.promotion_type for p in status.promotions] == ["PROMOTION_ALPINE"]
+
+
+def _status(xp: int) -> lq.UnitPromotionStatus:
+    return lq.UnitPromotionStatus(
+        unit_id=3997715,
+        unit_index=19,
+        unit_type="UNIT_SCOUT",
+        xp=xp,
+        xp_needed=15,
+    )
+
+
+def test_narrate_says_when_xp_is_there_but_nothing_is_offered():
+    text = narrate_unit_promotions(_status(15))
+    assert "offers no promotion" in text
+    assert "15/15" in text
+
+
+def test_narrate_shows_xp_below_the_threshold():
+    assert "XP 5/15" in narrate_unit_promotions(_status(5))

@@ -74,7 +74,7 @@ for i, c in Players[me]:GetCities():Members() do
         for dy = -3, 3 do for dx = -3, 3 do
             local tx, ty = cx + dx, cy + dy
             local d = Map.GetPlotDistance(cx, cy, tx, ty)
-            if d >= 1 and d <= 3 then
+            if d >= 1 and d <= 2 then
                 local pu = Map.GetUnitsAt(tx, ty)
                 if pu then for other in pu:Units() do
                     if other:GetOwner() ~= me then

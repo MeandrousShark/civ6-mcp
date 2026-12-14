@@ -654,7 +654,8 @@ def narrate_map(tiles: list[lq.TileInfo]) -> str:
 
 
 def narrate_strategic_map(data: lq.StrategicMapData) -> str:
-    dir_names = ["N", "NE", "SE", "S", "SW", "NW"]
+    # Same order as dirVecs in lua/map.py (higher Y = north)
+    dir_names = ["S", "SE", "NE", "N", "NW", "SW"]
     lines = ["=== STRATEGIC MAP ===", ""]
 
     # Fog boundaries
@@ -1148,7 +1149,9 @@ def narrate_test_trade(result: lq.TestTradeResult) -> str:
             + ", ".join(_describe_trade_item(i) for i in their_proposed)
         )
 
-    if result.rejected:
+    if result.note:
+        lines.append(f"\nAI response: {result.note}")
+    elif result.rejected:
         lines.append("\nAI response: REJECTED — will not trade at all")
     else:
         our_counter = [i for i in result.counter if i.side == "US"]
@@ -1362,7 +1365,15 @@ def _narrate_societies(societies: list[lq.SecretSociety]) -> list[str]:
 
 def narrate_unit_promotions(status: lq.UnitPromotionStatus) -> str:
     if not status.promotions:
-        return f"No promotions available for {status.unit_type} (id:{status.unit_id})."
+        if status.xp_needed and status.xp >= status.xp_needed:
+            return (
+                f"The game offers no promotion for {status.unit_type} (id:{status.unit_id}) "
+                f"right now, though XP is at the threshold ({status.xp}/{status.xp_needed})."
+            )
+        return (
+            f"No promotions yet for {status.unit_type} (id:{status.unit_id}): "
+            f"XP {status.xp}/{status.xp_needed}."
+        )
     lines = [f"Promotions for {status.unit_type} (id:{status.unit_id}):"]
     for p in status.promotions:
         lines.append(f"  {p.name} ({p.promotion_type}): {p.description}")
@@ -1485,7 +1496,7 @@ def narrate_district_advisor(
         adj_parts = [f"{v} {k}" for k, v in p.adjacency.items()]
         adj_str = ", ".join(adj_parts) if adj_parts else "no adjacency"
         lines.append(
-            f"  #{i} ({p.x},{p.y}) Adj: +{p.total_adjacency} ({adj_str}) — {p.terrain_desc}"
+            f"  #{i} ({p.x},{p.y}) Adj: +{p.total_adjacency} ({adj_str}) - {p.terrain_desc}"
         )
     return "\n".join(lines)
 
@@ -1817,7 +1828,7 @@ def narrate_trade_destinations(dests: list[lq.TradeDestination]) -> str:
         return "".join(parts)
 
     if domestic:
-        lines.append("\nDomestic (food + production to destination):")
+        lines.append("\nDomestic (food + production to origin city):")
         for d in domestic:
             lines.append(_fmt_dest(d))
     if foreign:
@@ -1914,7 +1925,7 @@ def _narrate_special_proposals(proposals: list[lq.CongressProposal]) -> list[str
 
 def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
     lines = []
-    imminent = not status.is_in_session and status.turns_until_next <= 0
+    imminent = not status.is_in_session and status.turns_until_next == 0
 
     if status.is_in_session or imminent:
         if status.special_session:

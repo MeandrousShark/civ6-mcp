@@ -582,9 +582,16 @@ class Dispatcher:
         store = self._get_store()
         game_id = await self._game_id()
         cur = await snap.capture(self.gs)
+        reported = store.load_reported_societies(game_id)
         report = snap.build_report(
-            cur, store.load_pre_end_turn(game_id), store.load_end_turn_result(game_id)
+            cur,
+            store.load_pre_end_turn(game_id),
+            store.load_end_turn_result(game_id),
+            reported_societies=reported,
         )
+        after = snap.reported_after(cur, reported)
+        if after is not None:
+            store.save_reported_societies(game_id, after)
         text = snap.render(report)
         ms = int((time.monotonic() - t0) * 1000)
         await self._log("snapshot", {}, text, ms, st)

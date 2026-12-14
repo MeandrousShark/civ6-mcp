@@ -173,7 +173,10 @@ def test_builders_priority_once_each_and_hot_zone(tmp_path):
     ua = [c[1] for c in civ.calls if c[0] == "unit_action"]
     # urgent: builder 10 is on the tile -> improve; hot-zone task skipped;
     # task (2,2) wants moveless builder 11 so falls to nearest free builder 12
-    assert ua[0] == {"unit_id": 10, "action": "improve", "improvement": "IMPROVEMENT_MINE"}
+    assert ua[0] == {
+        "unit_id": 10, "action": "improve", "improvement": "IMPROVEMENT_MINE",
+        "target_x": 5, "target_y": 5,
+    }
     assert ua[1]["unit_id"] == 12 and ua[1]["action"] == "move" and (ua[1]["target_x"], ua[1]["target_y"]) == (2, 2)
     assert len(ua) == 2  # no builders left for the normal task
     assert any("hot zone" in ln for ln in lines)

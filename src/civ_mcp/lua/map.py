@@ -277,8 +277,6 @@ local me = Game.GetLocalPlayer()
 local vis = PlayersVisibility[me]
 local pTech = Players[me]:GetTechs()
 local w, h = Map.GetGridSize()
--- Hex direction offsets (NE, E, SE, SW, W, NW) for offset coords
-local dirs = {{0,-1},{1,0},{0,1},{-1,1},{-1,0},{0,-1}}
 -- Actually use precise ray-cast: step along each cardinal hex direction
 -- For offset coordinates, direction deltas depend on row parity
 -- Simplified: use angular sectors by scanning radius rings
@@ -286,7 +284,7 @@ for _, c in Players[me]:GetCities():Members() do
     local cx, cy = c:GetX(), c:GetY()
     local nm = Locale.Lookup(c:GetName())
     -- For 6 directions, scan along a ray and find first unrevealed tile
-    -- Directions: N(0,-1), NE(+1,-1), SE(+1,+1), S(0,+1), SW(-1,+1), NW(-1,-1) approx
+    -- Directions: S(0,-1), SE(+1,-1), NE(+1,+1), N(0,+1), NW(-1,+1), SW(-1,-1) approx
     local dirVecs = {{0,-1},{1,-1},{1,1},{0,1},{-1,1},{-1,-1}}
     local fogDists = {}
     for _, dv in ipairs(dirVecs) do
@@ -570,10 +568,13 @@ print("{SENTINEL}")
 
 
 def build_district_advisor_query(city_id: int, district_type: str) -> str:
-    """Find valid tiles for a district with adjacency bonuses (InGame context).
+    """Find valid tiles for a district and rank them by engine adjacency (InGame context).
 
-    Uses hardcoded adjacency formulas for common districts rather than
-    parsing 157 Adjacency_YieldChanges rows in Lua.
+    Each tile's bonus is plot:GetAdjacencyYield, the same call the game's UI uses,
+    summed over the yields the district's adjacency rows can give. The hardcoded
+    formulas are only a fallback for when that call is missing or errors.
+    When no tile is valid and the city is at its specialty district cap, the
+    result is ERR:DISTRICT_CAP rather than a generic no-tiles error.
     """
     lua_ident(district_type, "district_type")
     return f"""
@@ -581,19 +582,58 @@ def build_district_advisor_query(city_id: int, district_type: str) -> str:
 local pTech = Players[Game.GetLocalPlayer()]:GetTechs()
 local dist = GameInfo.Districts["{district_type}"]
 if dist == nil then {_bail(f"ERR:DISTRICT_NOT_FOUND|{district_type}")} end
+-- Specialty districts (RequiresPopulation) are capped by population; the city
+-- center and Aqueduct-style districts don't count toward the cap.
+local specCount = 0
+for _, d in pCity:GetDistricts():Members() do
+    local dInfo = GameInfo.Districts[d:GetType()]
+    if dInfo and dInfo.RequiresPopulation then specCount = specCount + 1 end
+end
+local pop = pCity:GetPopulation()
+local popCap = 1 + math.floor((pop - 1) / 3)
+local atCap = dist.RequiresPopulation and specCount >= popCap
+local capMsg = "ERR:DISTRICT_CAP|City is at its specialty district cap: " .. specCount .. " of " .. popCap .. " for pop " .. pop .. " (1 + floor((pop-1)/3)); pop " .. (3 * popCap + 1) .. " unlocks another"
 local bq = pCity:GetBuildQueue()
 if not bq:CanProduce(dist.Hash, true) then
+    if atCap then {_bail_lua("capMsg")} end
     {_bail(f"ERR:CANNOT_PRODUCE|{district_type} cannot be produced in this city")}
 end
 local targets = CityManager.GetOperationTargets(pCity, CityOperationTypes.BUILD, {{[CityOperationTypes.PARAM_DISTRICT_TYPE] = dist.Hash}})
-if targets == nil then {_bail("ERR:NO_TARGETS|No valid placement targets found")} end
+if targets == nil then
+    if atCap then {_bail_lua("capMsg")} end
+    {_bail("ERR:NO_TARGETS|No valid placement targets found")}
+end
 local plotIndices = {{}}
 for k, v in pairs(targets) do
     if type(v) == "table" then
         for _, idx in ipairs(v) do table.insert(plotIndices, idx) end
     end
 end
-if #plotIndices == 0 then {_bail("ERR:NO_TILES|No valid placement tiles found")} end
+if #plotIndices == 0 then
+    if atCap then {_bail_lua("capMsg")} end
+    {_bail("ERR:NO_TILES|No valid placement tiles found")}
+end
+-- Yields this district's adjacency rows can give, deduplicated (e.g. YIELD_SCIENCE)
+local adjIds = {{}}
+for row in GameInfo.District_Adjacencies() do
+    if row.DistrictType == "{district_type}" then adjIds[row.YieldChangeId] = true end
+end
+local yieldList, seenYield = {{}}, {{}}
+for row in GameInfo.Adjacency_YieldChanges() do
+    if adjIds[row.ID] and not seenYield[row.YieldType] then
+        seenYield[row.YieldType] = true
+        local yInfo = GameInfo.Yields[row.YieldType]
+        if yInfo then
+            table.insert(yieldList, {{key = row.YieldType:gsub("YIELD_", ""):lower(), idx = yInfo.Index}})
+        end
+    end
+end
+-- nil if the call is missing or errors; the hand formula below then stands in
+local function engineAdj(plot, yIdx)
+    local ok, v = pcall(function() return plot:GetAdjacencyYield(me, pCity:GetID(), dist.Index, yIdx) end)
+    if ok and type(v) == "number" then return v end
+    return nil
+end
 local results = {{}}
 local dType = "{district_type}"
 for _, pIdx in ipairs(plotIndices) do
@@ -675,7 +715,15 @@ for _, pIdx in ipairs(plotIndices) do
         elseif dType == "DISTRICT_HARBOR" then
             adj_g = sea_resources
         end
-        local total = adj_s + adj_p + adj_g + adj_f + adj_c
+        local hand = {{science = adj_s, production = adj_p, gold = adj_g, faith = adj_f, culture = adj_c}}
+        local parts, total = {{}}, 0
+        for _, y in ipairs(yieldList) do
+            local v = engineAdj(plot, y.idx) or hand[y.key] or 0
+            if v > 0 then
+                table.insert(parts, y.key .. "=" .. string.format("%d", v))
+                total = total + v
+            end
+        end
         local terrain = ""
         local tInfo = GameInfo.Terrains[plot:GetTerrainType()]
         if tInfo then terrain = Locale.Lookup(tInfo.Name) end
@@ -683,13 +731,13 @@ for _, pIdx in ipairs(plotIndices) do
         local fInfo2 = nil
         if plot:GetFeatureType() >= 0 then fInfo2 = GameInfo.Features[plot:GetFeatureType()] end
         if fInfo2 then terrain = terrain .. " " .. Locale.Lookup(fInfo2.Name) end
-        table.insert(results, {{x=px, y=py, s=adj_s, p=adj_p, g=adj_g, f=adj_f, c=adj_c, total=total, terrain=terrain}})
+        table.insert(results, {{x=px, y=py, total=total, yields=table.concat(parts, ";"), terrain=terrain}})
     end
 end
 table.sort(results, function(a, b) return a.total > b.total end)
 for i = 1, math.min(#results, 10) do
     local r = results[i]
-    print("DPLOT|" .. r.x .. "," .. r.y .. "|" .. r.s .. "|" .. r.p .. "|" .. r.g .. "|" .. r.f .. "|" .. r.c .. "|" .. r.total .. "|" .. r.terrain)
+    print("DPLOT|" .. r.x .. "," .. r.y .. "|" .. string.format("%d", r.total) .. "|" .. r.yields .. "|" .. r.terrain)
 end
 print("{SENTINEL}")
 """
@@ -1310,38 +1358,25 @@ def parse_empire_resources_response(
 
 
 def parse_district_advisor_response(lines: list[str]) -> list[DistrictPlacement]:
-    """Parse DPLOT| lines from build_district_advisor_query."""
+    """Parse DPLOT|x,y|total|yield=N;yield=N|terrain lines from build_district_advisor_query."""
     results: list[DistrictPlacement] = []
     for line in lines:
         if line.startswith("DPLOT|"):
-            parts = line.split("|")
-            if len(parts) >= 9:
-                coords = parts[1].split(",")
+            parts = line.split("|", 4)
+            if len(parts) == 5:
+                x_str, y_str = parts[1].split(",")
                 adjacency: dict[str, int] = {}
-                s, p, g, f, c = (
-                    int(parts[2]),
-                    int(parts[3]),
-                    int(parts[4]),
-                    int(parts[5]),
-                    int(parts[6]),
-                )
-                if s:
-                    adjacency["science"] = s
-                if p:
-                    adjacency["production"] = p
-                if g:
-                    adjacency["gold"] = g
-                if f:
-                    adjacency["faith"] = f
-                if c:
-                    adjacency["culture"] = c
+                for item in parts[3].split(";"):
+                    key, sep, val = item.partition("=")
+                    if sep and int(val) > 0:
+                        adjacency[key] = int(val)
                 results.append(
                     DistrictPlacement(
-                        x=int(coords[0]),
-                        y=int(coords[1]),
+                        x=int(x_str),
+                        y=int(y_str),
                         adjacency=adjacency,
-                        total_adjacency=int(parts[7]),
-                        terrain_desc=parts[8],
+                        total_adjacency=int(parts[2]),
+                        terrain_desc=parts[4],
                     )
                 )
     return results

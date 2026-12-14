@@ -133,8 +133,15 @@ local function clean(s)
     s = s:gsub("[|~\\r\\n]", " ")
     return s
 end
+-- The Congress convenes from WORLD_CONGRESS_INITIAL_ERA (Medieval); the game's
+-- own UI gates on the same value, so an earlier countdown is not a session.
+local convened = true
+pcall(function()
+    convened = Game.GetEras():GetCurrentEra() >= GlobalParameters.WORLD_CONGRESS_INITIAL_ERA
+end)
 local meeting = wc:GetMeetingStatus()
 local turnsLeft = meeting and meeting.TurnsLeft or -1
+if not convened and not inSession then turnsLeft = -1 end
 local favor = Players[me]:GetFavor()
 local costs = wc:GetVotesandFavorCost(me)
 local maxVotes = costs.MaxVotes or 5

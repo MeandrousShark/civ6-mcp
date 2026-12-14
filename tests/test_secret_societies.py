@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +11,8 @@ import civ_mcp.lua as lq
 import civ_mcp.narrate as nr
 from civ_mcp.lua import models as m
 from civ_mcp.scripting import snapshot as sn
+from civ_mcp.scripting.daemon import ConnState
+from test_scripting_fakes import make_dispatcher, req
 
 # Societies are rows 0..3; hashes are negative on purpose. AWARE holds the keys
 # IsAwareOfSecretSociety answers true for, MEMBER is what GetSecretSociety returns.
@@ -218,6 +221,67 @@ def test_already_member_message():
     after = _cur([_row("Owls", True), _row("Hermetic", True, True)])
     ws = _wires(after, before)
     assert [w["msg"] for w in ws] == ["Discovered Owls (already in Hermetic, can't join)"]
+
+
+def test_mid_turn_discovery_fires_once_per_report():
+    # met during our own turn, so the pre-end_turn baseline already shows it aware
+    pre = dict(_cur([_row("Owls", True), _row("Hermetic", True)]), turn=5)
+    cur = dict(_cur([_row("Owls", True), _row("Hermetic", True)]), turn=6)
+    reported = {"T_Hermetic"}
+    rep = sn.build_report(cur, pre, None, reported_societies=reported)
+    fired = [w["msg"] for w in rep["tripwires"] if w["kind"] == "SOCIETY_DISCOVERED"]
+    assert len(fired) == 1 and fired[0].startswith("Discovered secret society Owls")
+    reported = sn.reported_after(cur, reported)
+    assert reported == {"T_Owls", "T_Hermetic"}
+    rep = sn.build_report(cur, pre, None, reported_societies=reported)
+    assert not [w for w in rep["tripwires"] if w["kind"] == "SOCIETY_DISCOVERED"]
+
+
+def test_no_persisted_set_falls_back_to_prev():
+    pre = dict(_cur([_row("Owls", True)]), turn=5)
+    cur = dict(_cur([_row("Owls", True)]), turn=6)
+    assert _wires(cur, pre) == []
+    assert len(_wires(cur, None)) == 1
+
+
+def test_reported_after_keeps_state_when_scan_fails():
+    assert sn.reported_after(_cur(None), {"T_Owls"}) is None
+    assert sn.reported_after(_cur(None), None) is None
+    assert sn.reported_after(_cur([_row("Owls", False)]), None) == set()
+
+
+def test_reported_societies_roundtrip(tmp_path):
+    st = sn.SnapshotStore(tmp_path / "snaps")
+    assert st.load_reported_societies("rome_42") is None
+    st.save_reported_societies("rome_42", {"T_Owls", "T_Hermetic"})
+    assert st.load_reported_societies("rome_42") == {"T_Owls", "T_Hermetic"}
+    assert st.load_reported_societies("other_1") is None
+    st.save_reported_societies("rome_42", set())
+    assert st.load_reported_societies("rome_42") == set()
+
+
+def test_snapshot_op_reports_mid_turn_discovery_once(tmp_path):
+    store = sn.SnapshotStore(tmp_path / "snaps")
+    store.save_pre_end_turn("rome_42", dict(_cur([_row("Owls", True), _row("Hermetic", True)]), turn=5))
+    store.save_reported_societies("rome_42", {"T_Hermetic"})
+    cur = dict(_cur([_row("Owls", True), _row("Hermetic", True)]), turn=6)
+
+    async def capture(gs):
+        return cur
+
+    mod = SimpleNamespace(capture=capture, build_report=sn.build_report,
+                          reported_after=sn.reported_after, render=sn.render)
+    disp, _ = make_dispatcher(tmp_path, store=store, snapshot_module=mod)
+
+    def fired():
+        r = asyncio.run(disp.handle(req("snapshot"), ConnState()))
+        rep = r["result"]["report"]
+        return [w["msg"] for w in rep["tripwires"] if w["kind"] == "SOCIETY_DISCOVERED"]
+
+    first = fired()
+    assert len(first) == 1 and "Owls" in first[0]
+    assert store.load_reported_societies("rome_42") == {"T_Owls", "T_Hermetic"}
+    assert fired() == []
 
 
 def test_report_and_render_summary():

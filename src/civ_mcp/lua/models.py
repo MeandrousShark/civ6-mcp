@@ -590,7 +590,7 @@ class FogBoundary:
     city_name: str
     city_x: int
     city_y: int
-    fog_distances: list[int]  # NE,E,SE,SW,W,NW — -1 means all explored
+    fog_distances: list[int]  # S,SE,NE,N,NW,SW - -1 means all explored
 
 
 @dataclass
@@ -828,6 +828,7 @@ class TestTradeResult:
     proposed: list[TestTradeItem] = field(default_factory=list)
     counter: list[TestTradeItem] = field(default_factory=list)
     rejected: bool = False
+    note: str = ""
 
 
 @dataclass

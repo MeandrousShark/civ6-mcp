@@ -191,9 +191,152 @@ def _require_gui_deps() -> None:
 # ---------------------------------------------------------------------------
 
 
+# Linux runs the Windows build under Proton, so the game is a wine process
+# named CivilizationVI.exe (no "Civ6" anywhere in its command line) wrapped
+# in Steam's reaper/supervisor chain. Matching is on argv[0] only, so shells
+# and tools that merely mention these names never match.
+_LINUX_GAME_EXES = frozenset(
+    {
+        "civilizationvi.exe",
+        "civilizationvi_dx12.exe",
+        "civ6_exe.exe",
+        "civ6",
+        "civ6sub",
+    }
+)
+_LINUX_LAUNCH_MARK = f"AppId={STEAM_APP_ID}"
+_KILL_POLL_SECONDS = 0.5
+_KILL_EXE_WAIT_SECONDS = 15
+_KILL_CHAIN_WAIT_SECONDS = 15
+
+
+def _proc_pids(root: str = "/proc") -> list[int]:
+    try:
+        return [int(n) for n in os.listdir(root) if n.isdigit()]
+    except OSError:
+        return []
+
+
+def _proc_argv(pid: int, root: str = "/proc") -> list[str]:
+    try:
+        with open(f"{root}/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def _proc_ppid(pid: int, root: str = "/proc") -> int | None:
+    try:
+        with open(f"{root}/{pid}/stat", "rb") as f:
+            stat = f.read().decode("utf-8", "replace")
+        # "pid (comm) S ppid ...": comm may contain spaces and parens
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _arg_basename(arg: str) -> str:
+    return arg.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _linux_protected_pids(root: str = "/proc") -> set[int]:
+    """This process and all its ancestors: never a kill target."""
+    protected: set[int] = set()
+    pid: int | None = os.getpid()
+    while pid and pid not in protected:
+        protected.add(pid)
+        pid = _proc_ppid(pid, root)
+    return protected
+
+
+def _linux_game_pids(root: str = "/proc") -> list[int]:
+    """Pids of the game binary itself (argv[0] is the game exe)."""
+    protected = _linux_protected_pids(root)
+    found = []
+    for pid in _proc_pids(root):
+        if pid in protected:
+            continue
+        argv = _proc_argv(pid, root)
+        if argv and _arg_basename(argv[0]) in _LINUX_GAME_EXES:
+            found.append(pid)
+    return sorted(found)
+
+
+def _linux_launcher_pids(root: str = "/proc") -> list[int]:
+    """Pids of Steam's reaper for the game (argv[0] reaper, AppId in args)."""
+    protected = _linux_protected_pids(root)
+    found = []
+    for pid in _proc_pids(root):
+        if pid in protected:
+            continue
+        argv = _proc_argv(pid, root)
+        if (
+            argv
+            and _arg_basename(argv[0]) == "reaper"
+            and _LINUX_LAUNCH_MARK in argv
+        ):
+            found.append(pid)
+    return sorted(found)
+
+
+def _linux_process_tree(roots: list[int], root: str = "/proc") -> list[int]:
+    """The given pids plus all their descendants, minus protected pids."""
+    children: dict[int, list[int]] = {}
+    for pid in _proc_pids(root):
+        ppid = _proc_ppid(pid, root)
+        if ppid is not None:
+            children.setdefault(ppid, []).append(pid)
+    protected = _linux_protected_pids(root)
+    seen: list[int] = []
+    stack = list(roots)
+    while stack:
+        pid = stack.pop()
+        if pid in seen or pid in protected:
+            continue
+        seen.append(pid)
+        stack.extend(children.get(pid, []))
+    return seen
+
+
+def _linux_signal(pids: list[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _kill_game_linux(root: str = "/proc") -> str:
+    """SIGKILL the game, then Steam's launch chain if it lingers. Blocking.
+
+    Returns "" once no game or launcher process is left, else an error text.
+    """
+    import signal
+
+    _linux_signal(_linux_game_pids(root), signal.SIGKILL)
+    for _ in range(int(_KILL_EXE_WAIT_SECONDS / _KILL_POLL_SECONDS)):
+        if not _linux_game_pids(root) and not _linux_launcher_pids(root):
+            return ""
+        if not _linux_game_pids(root):
+            break
+        time.sleep(_KILL_POLL_SECONDS)
+    # Exe is gone (or unkillable); the reaper chain is what Steam tracks.
+    for _ in range(int(_KILL_CHAIN_WAIT_SECONDS / _KILL_POLL_SECONDS)):
+        if not _linux_game_pids(root) and not _linux_launcher_pids(root):
+            return ""
+        _linux_signal(_linux_process_tree(_linux_launcher_pids(root), root), signal.SIGKILL)
+        _linux_signal(_linux_game_pids(root), signal.SIGKILL)
+        time.sleep(_KILL_POLL_SECONDS)
+    left = _linux_game_pids(root) + _linux_launcher_pids(root)
+    return f"Game processes still alive after SIGKILL: {left}"
+
+
 def is_game_running() -> bool:
     """Check if Civ 6 is running."""
-    if sys.platform in ("darwin", "linux"):
+    if sys.platform == "linux":
+        return bool(_linux_game_pids() or _linux_launcher_pids())
+    if sys.platform == "darwin":
         r = subprocess.run(
             ["pgrep", "-f", _ALLOWED_PROCESS_PATTERNS[0]],
             capture_output=True,
@@ -257,7 +400,16 @@ def _kill_game_sync() -> str:
     if not is_game_running():
         return "Game is not running."
 
-    if sys.platform in ("darwin", "linux"):
+    if sys.platform == "linux":
+        err = _kill_game_linux()
+        if err:
+            return f"ERROR: {err}"
+        log.info("Killed Civ 6, waiting %ds for Steam to deregister", _KILL_SETTLE_SECONDS)
+        time.sleep(_KILL_SETTLE_SECONDS)
+        if is_game_running():
+            return "ERROR: Game process reappeared after kill."
+        return "Game killed. Steam deregistration wait complete."
+    if sys.platform == "darwin":
         # Kill only the game binary — NOT Steam or other processes.
         # Using -x (exact match) instead of -f (pattern) to avoid
         # killing Steam when its command line contains "Civ6".
@@ -561,8 +713,13 @@ def _launch_game_sync() -> str:
         log.warning(
             "Game process running but tuner never opened — killing stale process"
         )
-        _kill_game_sync()
+        kill_result = _kill_game_sync()
         time.sleep(5)
+        if is_game_running():
+            return (
+                "ERROR: Game process is still running after the kill "
+                f"({kill_result}); refusing to launch a second instance."
+            )
 
     # Launch via Steam
     if sys.platform == "darwin":
@@ -2494,9 +2651,11 @@ async def restart_and_load(save_name: str | None = None) -> str:
     if pre_dismissed:
         log.info("Pre-kill: dismissed %s", pre_dismissed)
 
-    # Step 1: Kill
+    # Step 1: Kill, and never launch while the old game is still alive
     kill_result = await kill_game()
     results.append(f"Kill: {kill_result}")
+    if await asyncio.to_thread(is_game_running):
+        return " | ".join(results) + " | ABORTED: Game process is still running."
 
     # Step 2: Launch
     launch_result = await launch_game()

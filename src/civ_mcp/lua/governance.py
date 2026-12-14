@@ -10,7 +10,6 @@ from civ_mcp.lua._helpers import (
     _int,
     _lua_get_city,
     _lua_get_unit,
-    _lua_get_unit_gamecore,
     _require_feature,
     lua_ident,
     lua_int,
@@ -417,13 +416,24 @@ print("{SENTINEL}")
 
 
 def build_assign_governor(governor_type: str, city_id: int) -> str:
-    """Assign a governor to a city (InGame context)."""
+    """Assign an appointed governor to a city (InGame context).
+
+    The game UI only offers assignment when HasGovernor(hash) is true
+    (GovernorDetailsPanel.lua). Without that check the request is silently
+    dropped for a governor the player never appointed. The request is queued,
+    so the OK line only means it was sent: read it back with
+    build_assign_governor_check.
+    """
     lua_ident(governor_type, "governor_type")
     return f"""
 {_require_feature("governors")}
 {_lua_get_city(city_id)}
+local pGovs = Players[me]:GetGovernors()
 local gov = GameInfo.Governors["{governor_type}"]
 if gov == nil then {_bail(f"ERR:GOVERNOR_NOT_FOUND|{governor_type}")} end
+if not pGovs:HasGovernor(gov.Hash) then
+    {_bail_lua('"ERR:NOT_APPOINTED|" .. Locale.Lookup(gov.Name):gsub("|", "/") .. " is not appointed; appoint it with appoint_governor first"')}
+end
 if PlayerOperations.ASSIGN_GOVERNOR == nil then {_bail("ERR:API_MISSING|PlayerOperations.ASSIGN_GOVERNOR is nil")} end
 local params = {{}}
 params[PlayerOperations.PARAM_GOVERNOR_TYPE] = gov.Index
@@ -433,6 +443,38 @@ UI.RequestPlayerOperation(me, PlayerOperations.ASSIGN_GOVERNOR, params)
 print("OK:ASSIGNED|" .. Locale.Lookup(gov.Name) .. " to " .. Locale.Lookup(pCity:GetName()))
 print("{SENTINEL}")
 """
+
+
+def build_assign_governor_check(governor_type: str, city_id: int) -> str:
+    """Read the city a governor is assigned to (InGame context).
+
+    Prints ``ASSIGNED_TO|1|city`` when the governor's assigned city is the
+    requested one, else ``ASSIGNED_TO|0|city`` where city is the name it is
+    assigned to now, or Unassigned. Same GetAssignedCity read as the governor
+    list (build_governors_query).
+    """
+    lua_ident(governor_type, "governor_type")
+    return f"""
+{_require_feature("governors")}
+{_lua_get_city(city_id)}
+local gov = GameInfo.Governors["{governor_type}"]
+if gov == nil then {_bail(f"ERR:GOVERNOR_NOT_FOUND|{governor_type}")} end
+local g = Players[me]:GetGovernors():GetGovernor(gov.Hash)
+local assigned = g and g:GetAssignedCity() or nil
+local same = assigned ~= nil and assigned:GetID() == pCity:GetID()
+local where = assigned and (Locale.Lookup(assigned:GetName()):gsub("|", "/")) or "Unassigned"
+print("ASSIGNED_TO|" .. (same and "1" or "0") .. "|" .. where)
+print("{SENTINEL}")
+"""
+
+
+def parse_assigned_to(lines: list[str]) -> tuple[bool, str] | None:
+    """Parse ``ASSIGNED_TO|flag|city`` from build_assign_governor_check."""
+    for line in lines:
+        parts = line.split("|", 2)
+        if parts[0] == "ASSIGNED_TO" and len(parts) == 3:
+            return parts[1] == "1", parts[2]
+    return None
 
 
 def build_promote_governor(governor_type: str, promotion_type: str) -> str:
@@ -486,12 +528,35 @@ print("{SENTINEL}")
 """
 
 
+# Promotions the game offers a unit right now (InGame). This is the list the
+# unit panel shows: CanStartCommand(unit, PROMOTE, true, true) returns the
+# offered rows under PROMOTIONS. GetCommandTargets is a fallback for when that
+# list is empty. Expects ``unit`` in scope and fills ``offered``.
+_LUA_PROMOTE_OFFERED = """\
+local offered = {}
+local okC, canStart, tResults = pcall(UnitManager.CanStartCommand, unit, UnitCommandTypes.PROMOTE, true, true)
+if okC and canStart and tResults and tResults[UnitCommandResults.PROMOTIONS] then
+    for _, item in pairs(tResults[UnitCommandResults.PROMOTIONS]) do offered[#offered + 1] = item end
+end
+if #offered == 0 then
+    local okT, targets = pcall(UnitManager.GetCommandTargets, unit, UnitCommandTypes.PROMOTE)
+    if okT and targets and targets[UnitCommandResults.PROMOTIONS] then
+        for _, item in pairs(targets[UnitCommandResults.PROMOTIONS]) do offered[#offered + 1] = item end
+    end
+end"""
+
+
 def build_unit_promotions_query(unit_index: int) -> str:
-    """List available promotions for a unit (GameCore context)."""
+    """List the promotions the game offers a unit now (InGame context).
+
+    Prints ``XP|xp|next_xp|promotion_count``. Below the XP threshold the game
+    is not asked, so no PROMO lines are printed.
+    """
     return f"""
-{_lua_get_unit_gamecore(unit_index)}
-local x, y = unit:GetX(), unit:GetY()
-if x == -9999 then {_bail("ERR:UNIT_CONSUMED")} end
+local me = Game.GetLocalPlayer()
+local unit = UnitManager.GetUnit(me, {unit_index})
+if unit == nil then {_bail("ERR:UNIT_NOT_FOUND")} end
+if unit:GetX() == -9999 then {_bail("ERR:UNIT_CONSUMED")} end
 local typeIdx = unit:GetType()
 if typeIdx == nil then {_bail("ERR:UNIT_NO_TYPE")} end
 local info = GameInfo.Units[typeIdx]
@@ -499,43 +564,20 @@ local ut = info and info.UnitType or "UNKNOWN"
 local promClass = info and info.PromotionClass or ""
 print("UNIT|" .. {unit_index} .. "|" .. (unit:GetID() % 65536) .. "|" .. ut)
 local exp = unit:GetExperience()
+if exp == nil then {_bail("ERR:NO_EXPERIENCE|Unit has no experience object")} end
 {_LUA_XP_THRESHOLD}
 print("XP|" .. xp .. "|" .. xpNeeded .. "|" .. xpPromoCount)
 if xp < xpNeeded then
     print("{SENTINEL}")
     return
 end
-local prereqMap = {{}}
-for row in GameInfo.UnitPromotionPrereqs() do
-    local pt = row.UnitPromotion
-    if not prereqMap[pt] then prereqMap[pt] = {{}} end
-    table.insert(prereqMap[pt], row.PrereqUnitPromotion)
-end
-for promo in GameInfo.UnitPromotions() do
-    if promo.PromotionClass == promClass then
-        if not exp:HasPromotion(promo.Index) then
-            local prereqs = prereqMap[promo.UnitPromotionType]
-            local prereqMet = true
-            if prereqs and #prereqs > 0 then
-                prereqMet = false
-                for _, reqType in ipairs(prereqs) do
-                    local reqInfo = GameInfo.UnitPromotions[reqType]
-                    if reqInfo and exp:HasPromotion(reqInfo.Index) then
-                        prereqMet = true
-                        break
-                    end
-                end
-            end
-            if prereqMet then
-                local canPromote = false
-                pcall(function() canPromote = exp:CanPromote(promo.Index) end)
-                if canPromote then
-                    local name = Locale.Lookup(promo.Name)
-                    local desc = Locale.Lookup(promo.Description):gsub("|","/"):gsub("\\n"," ")
-                    print("PROMO|" .. promo.UnitPromotionType .. "|" .. name:gsub("|","/") .. "|" .. desc)
-                end
-            end
-        end
+{_LUA_PROMOTE_OFFERED}
+for _, item in ipairs(offered) do
+    local row = GameInfo.UnitPromotions[item]
+    if row and not exp:HasPromotion(row.Index) then
+        local name = Locale.Lookup(row.Name):gsub("|", "/")
+        local desc = Locale.Lookup(row.Description):gsub("|", "/"):gsub("\\n", " ")
+        print("PROMO|" .. row.UnitPromotionType .. "|" .. name .. "|" .. desc)
     end
 end
 print("{SENTINEL}")
@@ -545,10 +587,9 @@ print("{SENTINEL}")
 def build_promote_unit(unit_index: int, promotion_type: str) -> str:
     """Request a unit promotion the way the game UI does (InGame context).
 
-    UnitPanel/UnitPromotionPopup get the offered promotions from
-    UnitManager.CanStartCommand(unit, PROMOTE, true, true) and pass the listed
-    value as PARAM_PROMOTION_TYPE to RequestCommand. GameCore SetPromotion
-    adds the promotion but never advances the unit level, so the game keeps
+    The value passed is one the unit panel lists (see _LUA_PROMOTE_OFFERED),
+    sent as PARAM_PROMOTION_TYPE to RequestCommand. GameCore SetPromotion adds
+    the promotion but never advances the unit level, so the game keeps
     offering one. The engine applies its own promotion heal.
 
     RequestCommand is queued: verify with build_unit_promotion_state in a
@@ -563,24 +604,21 @@ if promo == nil then {_bail(f"ERR:PROMOTION_NOT_FOUND|{promotion_type}")} end
 local exp = unit:GetExperience()
 if exp == nil then {_bail("ERR:NO_EXPERIENCE|Unit has no experience object")} end
 local had = exp:HasPromotion(promo.Index)
+{_LUA_PROMOTE_OFFERED}
 local value = nil
-local offered = {{}}
-local ok, canStart, tResults = pcall(UnitManager.CanStartCommand, unit, UnitCommandTypes.PROMOTE, true, true)
-if ok and canStart and tResults then
-    local list = tResults[UnitCommandResults.PROMOTIONS]
-    if list then
-        for _, item in pairs(list) do
-            -- The game lists row indexes; match the hash too in case that changes.
-            if item == promo.Index or item == promo.Hash then value = item end
-            local row = GameInfo.UnitPromotions[item]
-            table.insert(offered, row and row.UnitPromotionType or tostring(item))
-        end
-    end
+for _, item in ipairs(offered) do
+    -- The game lists row indexes; match the hash too in case that changes.
+    if item == promo.Index or item == promo.Hash then value = item end
 end
 if value == nil then
     if had then {_bail(f"ERR:ALREADY_HAS_PROMOTION|{promotion_type}")} end
-    local names = #offered > 0 and table.concat(offered, ", ") or "none"
-    {_bail_lua('"ERR:CANNOT_PROMOTE|{0} is not offered by the game. Offered: " .. names'.format(promotion_type))}
+    local names = {{}}
+    for _, item in ipairs(offered) do
+        local row = GameInfo.UnitPromotions[item]
+        table.insert(names, row and row.UnitPromotionType or tostring(item))
+    end
+    local listed = #names > 0 and table.concat(names, ", ") or "none"
+    {_bail_lua('"ERR:CANNOT_PROMOTE|{0} is not offered by the game. Offered: " .. listed'.format(promotion_type))}
 end
 local level = exp:GetLevel()
 local nextXp = exp:GetExperienceForNextLevel()

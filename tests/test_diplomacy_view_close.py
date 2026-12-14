@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from trade_fakes import PROPOSED, TradeConn, response_event
 
 import civ_mcp.lua as lq
 from civ_mcp import game_lifecycle
@@ -448,21 +449,35 @@ def test_close_relooks_up_state_after_renumbering():
     assert conn.writes == []
 
 
+class TradeViewConn(TradeConn):
+    """Scripted trade replies that also record the view-state calls."""
+
+    def __init__(self):
+        super().__init__()
+        self.view_calls: list[tuple[int, str]] = []
+
+    async def execute_in_state(self, idx, lua, timeout=5.0):
+        self.view_calls.append((idx, lua))
+        return ["DAV|CLOSED|x"]
+
+
 def test_propose_trade_closes_the_view_instead_of_hiding_it(no_sleep):
-    conn = FakeConn({149: "DiplomacyActionView"}, ["DAV|CLOSED|x"])
+    conn = TradeViewConn()
+    conn.response = [response_event("REJECTED", "AI_REFUSE_DEAL", PROPOSED)]
     gs = GameState(conn)  # type: ignore[arg-type]
-    asyncio.run(gs.propose_trade(1, _DEAL, _DEAL))
-    assert [idx for idx, _ in conn.state_calls] == [149]
+    asyncio.run(gs.propose_trade(3, _DEAL, _DEAL))
+    assert [idx for idx, _ in conn.view_calls] == [149]
     for lua in conn.writes:
         for marker in FORCE_HIDE_MARKERS:
             assert marker not in lua
 
 
 def test_test_trade_closes_the_view(no_sleep):
-    conn = FakeConn({149: "DiplomacyActionView"})
+    conn = TradeViewConn()
+    conn.response = [response_event("ADJUSTED")]
     gs = GameState(conn)  # type: ignore[arg-type]
-    asyncio.run(gs.test_trade(1, _DEAL, _DEAL))
-    assert [idx for idx, _ in conn.state_calls] == [149]
+    asyncio.run(gs.test_trade(3, _DEAL, _DEAL))
+    assert [idx for idx, _ in conn.view_calls] == [149]
 
 
 def test_no_close_after_early_error(no_sleep):
@@ -550,7 +565,8 @@ def test_end_turn_without_pending_war_only_closes_the_view(no_sleep):
     gs = GameState(conn)  # type: ignore[arg-type]
     asyncio.run(_close_diplomacy_before_end_turn(gs))
     assert [i for i, _ in conn.state_calls] == [149]
-    assert conn.writes == []
+    # the only write is the queue check made right before the view close
+    assert len(conn.writes) == 1 and 'print("DQ|"' in conn.writes[0]
 
 
 def test_unreleased_close_results_warn(caplog):

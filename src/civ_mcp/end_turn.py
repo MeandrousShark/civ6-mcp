@@ -162,7 +162,7 @@ async def _world_congress_gate(gs: GameState) -> str | None:
         return None
     if wc_status.is_in_session:
         agenda = [r for r in wc_status.resolutions if not r.is_passed]
-    elif wc_status.turns_until_next <= 0:
+    elif wc_status.turns_until_next == 0:
         # Before the session opens the rows are last session's results, but
         # the handler must be registered before ACTION_ENDTURN opens it.
         agenda = list(wc_status.resolutions)
@@ -217,7 +217,7 @@ async def _can_end_despite_blockers(
     return False
 
 
-async def _close_diplomacy_before_end_turn(gs: GameState) -> None:
+async def _close_diplomacy_before_end_turn(gs: GameState) -> str | None:
     """Release the diplomacy screen before ACTION_ENDTURN.
 
     A diplomacy screen left initialized keeps its engine lock, and the next AI
@@ -229,11 +229,17 @@ async def _close_diplomacy_before_end_turn(gs: GameState) -> None:
         await gs.finish_war_cleanup()
     except Exception:
         log.warning("Pre-end-turn war session close failed", exc_info=True)
+    # The war cleanup awaits, so a reply may have landed since the last check;
+    # closing the view would orphan it.
+    stuck = await _stuck_reply_refusal(gs)
+    if stuck:
+        return stuck
     try:
         dav = await gs.close_diplomacy_view()
         log_diplomacy_view_close(dav, "pre-end-turn")
     except Exception:
         log.debug("Pre-end-turn diplomacy view close failed", exc_info=True)
+    return None
 
 
 async def _end_turn_preflight(gs: GameState) -> str | None:
@@ -260,6 +266,40 @@ async def _end_turn_preflight(gs: GameState) -> str | None:
         return None
     await asyncio.sleep(0.5)
     return await check()
+
+
+async def _stuck_reply_refusal(gs: GameState) -> str | None:
+    """Refuse before any session or screen is closed while an AI reply is stuck.
+
+    Closing the session or the diplomacy screen would orphan a queued AI
+    statement, so this runs ahead of the sweep. Only the stuck-reply case
+    refuses here; the other queue evidence goes through ``_end_turn_gate``.
+    """
+    risk = await gs.diplomacy_queue_risk()
+    if risk is not None and risk.stuck_reply:
+        return f"Cannot end turn: {risk.text}."
+    return None
+
+
+async def _end_turn_gate(gs: GameState) -> str | None:
+    """Why end_turn must not send ACTION_ENDTURN right now, or None.
+
+    The queued-AI-session check runs first because it polls for a couple of
+    seconds; the open-session/screen preflight runs after it, so a session
+    that opened meanwhile is still caught. Only the game's own HasQueuedSession
+    returning boolean true refuses; CSV evidence never does and is only logged.
+    """
+    queued = await gs.diplomacy_queue_risk()
+    if queued is not None and queued.blocking:
+        return f"Cannot end turn: {queued.text}."
+    if queued is not None:
+        log.warning("Queued diplomacy request not blocking end_turn: %s", queued.text)
+    # The game silently drops ACTION_ENDTURN while e.g. a leader or deal
+    # screen is open, and polling would then wait ~10 minutes for nothing.
+    blocked = await _end_turn_preflight(gs)
+    if blocked:
+        return f"Cannot end turn: {blocked}. Close it (or answer it), then end_turn again."
+    return None
 
 
 async def _end_turn_request_dropped(gs: GameState, turn_before: int | None) -> bool:
@@ -1416,12 +1456,23 @@ async def execute_end_turn(gs: GameState) -> str:
         if gs._pending_end_turn_from is not None:
             turn_before = gs._pending_end_turn_from
     else:
-        await _close_diplomacy_before_end_turn(gs)
-        # The game silently drops ACTION_ENDTURN while e.g. a leader or deal
-        # screen is open, and polling would then wait ~10 minutes for nothing.
-        blocked = await _end_turn_preflight(gs)
-        if blocked:
-            return f"Cannot end turn: {blocked}. Close it (or answer it), then end_turn again."
+        stuck = await _stuck_reply_refusal(gs)
+        if stuck:
+            return stuck
+        closed = await gs.close_own_sessions()
+        if closed:
+            log.warning("Pre-end-turn: closed leftover own sessions with players %s", closed)
+        # A reply that showed up during the sweep makes it skip, and the screen
+        # cleanup below would orphan it just the same: refuse before it.
+        stuck = await _stuck_reply_refusal(gs)
+        if stuck:
+            return stuck
+        stuck = await _close_diplomacy_before_end_turn(gs)
+        if stuck:
+            return stuck
+        refused = await _end_turn_gate(gs)
+        if refused:
+            return refused
         await gs.conn.execute_write(lua)
         gs._pending_end_turn = True
         gs._pending_end_turn_from = turn_before

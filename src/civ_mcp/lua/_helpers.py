@@ -250,22 +250,21 @@ def raise_if_unsupported(lines: list[str]) -> None:
 
 
 def _lua_close_diplo_session() -> str:
-    """Lua snippet: close any open diplomacy session with ``target``.
+    """Lua snippet: answer NEGATIVE and close any open session with ``target``.
 
+    One NEGATIVE and one CloseSession; the engine applies both after the chunk.
     Expects ``me`` and ``target`` to be defined in scope. The diplomacy
     screen is closed afterwards by a separate call in its own Lua state
     (``build_close_diplomacy_view``); hiding it from here would leave its
     engine event lock held.
     """
     return (
-        "for r = 1, 5 do "
-        "sid = DiplomacyManager.FindOpenSessionID(me, target) "
-        "if not sid or sid < 0 then break end "
+        "do local sid = DiplomacyManager.FindOpenSessionID(me, target) "
+        "if sid and sid >= 0 then "
         'DiplomacyManager.AddResponse(sid, me, "NEGATIVE") '
         "sid = DiplomacyManager.FindOpenSessionID(me, target) "
-        "if not sid or sid < 0 then break end "
-        "DiplomacyManager.CloseSession(sid) "
-        "end"
+        "if sid and sid >= 0 then DiplomacyManager.CloseSession(sid) end "
+        "end end"
     )
 
 
