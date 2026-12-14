@@ -138,7 +138,9 @@ the Python fallback distance checks use.
 - **Tripwires:** `ENEMY_NEAR_CITY`, `NEW_WAR`, `CITY_LOST`, `CITY_DAMAGED`,
   `LOYALTY_RISK`, `WOUNDED_EXPOSED`, plus `UNPOWERED` (city short of power,
   with fuel stock; flags a Terrestrial Laser that won't add light years),
-  `AMENITY_SHORT` (3+ cities below amenity need) and `SPY_SLOT_OPEN`.
+  `AMENITY_SHORT` (3+ cities below amenity need), `SPY_SLOT_OPEN` and
+  `SOCIETY_DISCOVERED` (Secret Societies mode: a society was discovered; join
+  by appointing its governor, permanent and one only).
   Printed first.
 - **Nuclear strikes:** only fallout on plots we have revealed is read. A tile
   is new when its fallout turns went up since the stored snapshot and we could

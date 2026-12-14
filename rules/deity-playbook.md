@@ -229,6 +229,32 @@ those buildings for every type.
   vote you care about, sell spare favor to AIs for gold or GPT (`propose_trade`,
   test first). Keep a reserve only once World Congress votes matter to you.
 
+## Secret Societies (game mode)
+
+Data: `DLC/Ethiopia/Data/Ethiopia_SecretSocieties_MODE.xml`. Each society is a
+governor; joining = `appoint_governor("GOVERNOR_<SOCIETY>")`. Join only one, ever,
+and it can't be undone. The first discovery gives +1 governor title. Society
+promotions unlock by era (Medieval, Industrial, Atomic) and can't be assigned to a city.
+
+| Society | Discovered by | Tier 1 | Medieval | Industrial |
+|---|---|---|---|---|
+| Hermetic Order | natural wonder (100%) | Ley Lines: +2 adjacency per adjacent Ley Line for every specialty district | Alchemical Society (University, +gold = Campus science adjacency) | Ley Lines +1 yield per Great Person earned |
+| Owls of Minerva | meeting a city-state (80%) | +1 Economic slot; trade routes to a city-state give 1 envoy there (tier 1 needs an envoy sent) | Gilded Vault (Bank, +culture = Commercial Hub gold adjacency; +1 trade route with a Harbor) | +1 Wildcard slot, +2 spies |
+| Voidsingers | goody hut (70%) | Old God Obelisk (Monument, any-Great-Work slot, +1 loyalty) | Cities get 20% of faith as gold, science and culture | Cultists (faith-bought, -10 loyalty in foreign cities) |
+| Sanguine Pact | barb camp clear (70%) | Vampire in the capital | Vampire + Vampire Castles | Vampires -5 CS to adjacent enemies |
+
+- Pick the society that fits the plan: Hermetic for science or culture (Ley Line
+  Campuses/Theaters), Owls for diplomacy or trade, Voidsingers for religion,
+  Sanguine for early domination. When it's a close call, lean Owls: gold helps every
+  victory type (user tip, game 2). Don't just take whichever popup comes first.
+- **Trigger:** on `SOCIETY_DISCOVERED`, decide that turn: join if it's the target
+  society, or note in the plan which trigger we're chasing for the right one
+  (send a scout to a natural wonder, meet a city-state, pop a hut, clear a camp).
+- Hermetic: join before placing districts. Ley Lines (flat or hill desert, plains,
+  grass, tundra) get revealed on join; site Campus/IZ/Theater/Hub next to them.
+- Diplomacy: AIs in the same society get +8 opinion of us (plus alliance points),
+  AIs in a different one get -5. Joining picks a side; weigh which neighbors are in which.
+
 ## Victory notes
 
 - Science (GS): Earth Satellite, Moon Landing, Mars Colony, Exoplanet Expedition, then

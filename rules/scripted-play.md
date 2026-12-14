@@ -54,7 +54,9 @@ call. Otherwise script it.**
   with no nuke launched: move units and builders off it, check our
   reactors' age), `UNPOWERED` (fix power before a powered project like
   the Terrestrial Laser), `AMENITY_SHORT` (trade or build for amenities),
-  `SPY_SLOT_OPEN` (build or buy a spy).
+  `SPY_SLOT_OPEN` (build or buy a spy), `SOCIETY_DISCOVERED` (a secret society
+  found: decide whether to join with `appoint_governor`; joining is permanent
+  and only one society ever).
 
 ## Writing scripts
 

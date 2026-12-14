@@ -1326,10 +1326,38 @@ def narrate_governors(gov: lq.GovernorStatus) -> str:
                         f"    L{p.level}: {p.name} ({p.promotion_type}) — {p.description}"
                     )
 
+    if gov.societies:
+        lines.extend(_narrate_societies(gov.societies))
+
     lines.append(
         "\nUse appoint_governor/assign_governor/promote_governor(governor_type, promotion_type)."
     )
     return "\n".join(lines)
+
+
+def _narrate_societies(societies: list[lq.SecretSociety]) -> list[str]:
+    lines = ["\nSecret Societies:"]
+    member = next((s for s in societies if s.member), None)
+    for s in societies:
+        if s.member:
+            lines.append(f"  MEMBER of {s.name}")
+            if s.description:
+                lines.append(f"    {s.description}")
+        elif s.aware and member is None:
+            lines.append(
+                f'  {s.name} - discovered, can JOIN: appoint_governor("{s.governor_type}") '
+                "(permanent, only one society ever)"
+            )
+            if s.description:
+                lines.append(f"    {s.description}")
+        elif s.aware:
+            lines.append(f"  {s.name} - discovered, can't join (already in {member.name})")
+    if member is not None:
+        lines.append("  Other societies can no longer be joined.")
+    hidden = [s.name for s in societies if not s.aware and not s.member]
+    if hidden:
+        lines.append(f"  Not yet discovered: {', '.join(hidden)}")
+    return lines
 
 
 def narrate_unit_promotions(status: lq.UnitPromotionStatus) -> str:

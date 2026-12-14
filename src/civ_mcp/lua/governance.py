@@ -29,6 +29,7 @@ from civ_mcp.lua.models import (
     PolicyInfo,
     PolicySlot,
     PromotionOption,
+    SecretSociety,
     UnitPromotionStatus,
 )
 
@@ -243,6 +244,43 @@ print("OK:POLICIES_SET|Policies updated. Use get_policies to verify.")
 print("{SENTINEL}")
 """
 
+# Secret Societies mode keeps each society as a governor. Needs pGovs. Prints
+# SOCIETY|type|governor|name|aware|member|description and fills civmcpSocGov
+# (governor type -> true when we could join it now: aware, and in no society).
+# GameInfo.SecretSocieties is nil when the mode is off, so nothing is printed.
+# IsAwareOfSecretSociety gets the row index, then the hash (the UI passes the
+# GetSecretSociety value; unverified which one it wants).
+_LUA_SOCIETIES = """
+local civmcpSocGov = {}
+if GameInfo.SecretSocieties ~= nil then
+    local memberVal = nil
+    pcall(function() memberVal = pGovs:GetSecretSociety() end)
+    local inAny = memberVal ~= nil and memberVal ~= -1
+    local memberType = nil
+    if inAny then
+        local mrow = GameInfo.SecretSocieties[memberVal]
+        memberType = mrow and mrow.SecretSocietyType or nil
+    end
+    local function civmcpAware(row)
+        for _, key in ipairs({row.Index, row.Hash}) do
+            local ok, v = pcall(function() return pGovs:IsAwareOfSecretSociety(key) end)
+            if ok and v then return true end
+        end
+        return false
+    end
+    for row in GameInfo.SecretSocieties() do
+        local isMember = memberType ~= nil and memberType == row.SecretSocietyType
+        local aware = isMember or civmcpAware(row)
+        local name = Locale.Lookup(row.Name):gsub("|", "/")
+        local desc = row.Description and Locale.Lookup(row.Description):gsub("|", "/"):gsub("\\n", " ") or ""
+        local govType = row.GovernorType or ""
+        if govType ~= "" then civmcpSocGov[govType] = (aware and not inAny) and true or false end
+        print("SOCIETY|" .. row.SecretSocietyType .. "|" .. govType .. "|" .. name
+            .. "|" .. (aware and "1" or "0") .. "|" .. (isMember and "1" or "0") .. "|" .. desc)
+    end
+end
+"""
+
 
 def build_governors_query() -> str:
     """Read governor status, appointed governors, and available types (InGame context)."""
@@ -255,6 +293,9 @@ local pts = pGovs:GetGovernorPoints()
 local spent = pGovs:GetGovernorPointsSpent()
 local canAppoint = pGovs:CanAppoint() and "1" or "0"
 print("STATUS|" .. pts .. "|" .. spent .. "|" .. canAppoint)
+"""
+        + _LUA_SOCIETIES
+        + """
 local appointedTypes = {}
 for row in GameInfo.Governors() do
     if row.TransitionStrength and row.TransitionStrength > 0 and pGovs:HasGovernor(row.Hash) then
@@ -289,7 +330,8 @@ for row in GameInfo.Governors() do
     end
 end
 for gov in GameInfo.Governors() do
-    if gov.TransitionStrength and gov.TransitionStrength > 0 and not appointedTypes[gov.GovernorType] then
+    if gov.TransitionStrength and gov.TransitionStrength > 0 and not appointedTypes[gov.GovernorType]
+        and civmcpSocGov[gov.GovernorType] ~= false then
         local gName = Locale.Lookup(gov.Name)
         local gTitle = Locale.Lookup(gov.Title)
         local gDesc = gov.Description and Locale.Lookup(gov.Description):gsub("|", "/"):gsub("\\n", " ") or ""
@@ -311,6 +353,41 @@ end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
     )
+
+
+def build_society_query() -> str:
+    """InGame: SOCIETY lines for every secret society (none when the mode is off)."""
+    return (
+        """
+local pGovs = nil
+if GameInfo.SecretSocieties ~= nil then pGovs = Players[Game.GetLocalPlayer()]:GetGovernors() end
+"""
+        + _LUA_SOCIETIES
+        + 'print("{SENTINEL}")'.replace("{SENTINEL}", SENTINEL)
+        + "\n"
+    )
+
+
+def parse_society_lines(lines: list[str]) -> list[SecretSociety]:
+    """Parse SOCIETY|type|governor|name|aware|member|description lines."""
+    out: list[SecretSociety] = []
+    for line in lines:
+        if not line.startswith("SOCIETY|"):
+            continue
+        parts = line.split("|", 6)
+        if len(parts) < 6:
+            continue
+        out.append(
+            SecretSociety(
+                society_type=parts[1],
+                governor_type=parts[2],
+                name=parts[3],
+                aware=parts[4] == "1",
+                member=parts[5] == "1",
+                description=parts[6] if len(parts) > 6 else "",
+            )
+        )
+    return out
 
 
 def build_appoint_governor(governor_type: str) -> str:
@@ -1095,6 +1172,7 @@ def parse_governors_response(lines: list[str]) -> GovernorStatus:
         can_appoint=can_appoint,
         appointed=appointed,
         available_to_appoint=available,
+        societies=parse_society_lines(lines),
     )
 
 

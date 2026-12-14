@@ -906,6 +906,18 @@ class AppointedGovernor:
 
 
 @dataclass
+class SecretSociety:
+    """A Secret Societies society; joined by appointing its governor."""
+
+    society_type: str
+    governor_type: str
+    name: str
+    aware: bool
+    member: bool
+    description: str = ""
+
+
+@dataclass
 class GovernorStatus:
     """Full governor status for the player."""
 
@@ -914,6 +926,7 @@ class GovernorStatus:
     can_appoint: bool
     appointed: list[AppointedGovernor] = field(default_factory=list)
     available_to_appoint: list[GovernorInfo] = field(default_factory=list)
+    societies: list[SecretSociety] = field(default_factory=list)
 
 
 @dataclass

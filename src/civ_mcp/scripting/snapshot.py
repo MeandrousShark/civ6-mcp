@@ -32,6 +32,7 @@ from civ_mcp.lua.cities import (
 )
 from civ_mcp.lua.diplomacy import build_nuke_watch_query, parse_nuke_watch
 from civ_mcp.lua.espionage import build_spy_capacity_query, parse_spy_capacity
+from civ_mcp.lua.governance import build_society_query, parse_society_lines
 from civ_mcp.lua.map import build_stockpile_query, parse_stockpile_response
 from civ_mcp.lua.victory import SPACE_PROJECT_LABELS
 from civ_mcp.nukes import banner_lines, classify, event_line, valid, wmd_war_line
@@ -287,6 +288,23 @@ async def capture(gs: Any) -> dict:
     except Exception as e:
         errors.append(f"spies: {e}")
 
+    societies: list[dict] | None = None
+    try:
+        rows = parse_society_lines(await gs.conn.execute_write(build_society_query()))
+        if rows:
+            societies = [
+                {
+                    "type": r.society_type,
+                    "governor": r.governor_type,
+                    "name": r.name,
+                    "aware": r.aware,
+                    "member": r.member,
+                }
+                for r in rows
+            ]
+    except Exception as e:
+        errors.append(f"societies: {e}")
+
     ov_d = _jsonable(ov)
     ov_d.pop("rankings", None)
     unit_rows = []
@@ -314,6 +332,7 @@ async def capture(gs: Any) -> dict:
         "fuel": fuel,
         "nukes": nukes,
         "spies": spies,
+        "societies": societies,
         "errors": errors,
     }
 
@@ -932,6 +951,31 @@ def _hot_zones(cur: dict, civs: dict[Any, dict]) -> list[dict]:
     return zones
 
 
+def _society_wires(cur: dict, prev: dict | None) -> list[dict]:
+    """SOCIETY_DISCOVERED for each society aware now but not in the previous snapshot."""
+    rows = cur.get("societies") or []
+    member = next((r for r in rows if r.get("member")), None)
+    was = {
+        r.get("type")
+        for r in ((prev or {}).get("societies") or [])
+        if r.get("aware")
+    }
+    wires = []
+    for r in rows:
+        if not r.get("aware") or r.get("member") or r.get("type") in was:
+            continue
+        if member is not None:
+            msg = f"Discovered {r['name']} (already in {member['name']}, can't join)"
+        else:
+            msg = (
+                f"Discovered secret society {r['name']}: join with "
+                f"appoint_governor(\"{r.get('governor')}\") if it fits the plan "
+                "(permanent, one only)"
+            )
+        wires.append({"kind": "SOCIETY_DISCOVERED", "msg": msg, "x": None, "y": None})
+    return wires
+
+
 def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None) -> dict:
     turn = cur.get("turn")
     civs = _civ_map(cur)
@@ -972,6 +1016,7 @@ def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None)
         events = end_turn[1]
 
     wires = _tripwires(cur, diff, civs)
+    wires.extend(_society_wires(cur, prev))
     blasts: list[dict] = []
     if have_prev and prev is not None:
         notes = [n.get("type_name", "") for n in cur.get("notifications") or []]
@@ -1025,6 +1070,7 @@ def build_report(cur: dict, prev: dict | None, end_turn: tuple[int, str] | None)
         "wmd_wars": wmd_war_line(cur.get("nukes")),
         "fuel": cur.get("fuel") or {},
         "spies": cur.get("spies"),
+        "societies": cur.get("societies"),
         "hot_zones": _hot_zones(cur, civs),
         "notifications": cur.get("notifications") or [],
         "errors": cur.get("errors") or [],
@@ -1095,6 +1141,17 @@ def render(report: dict) -> str:
 
     if report.get("wmd_wars"):
         L.append(report["wmd_wars"])
+
+    socs = report.get("societies")
+    if socs:
+        joined = next((x for x in socs if x.get("member")), None)
+        found = [x["name"] for x in socs if x.get("aware") and not x.get("member")]
+        if joined:
+            L.append(f"Societies: member {joined['name']}")
+        elif found:
+            L.append(f"Societies: discovered {', '.join(found)}; none joined")
+        else:
+            L.append("Societies: none discovered")
 
     diff = report.get("ai_turn_diff") or []
     if diff:
