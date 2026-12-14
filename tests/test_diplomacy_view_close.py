@@ -565,8 +565,8 @@ def test_end_turn_without_pending_war_only_closes_the_view(no_sleep):
     gs = GameState(conn)  # type: ignore[arg-type]
     asyncio.run(_close_diplomacy_before_end_turn(gs))
     assert [i for i, _ in conn.state_calls] == [149]
-    # the only write is the queue check made right before the view close
-    assert len(conn.writes) == 1 and 'print("DQ|"' in conn.writes[0]
+    # the only writes are queue checks made right before the view close
+    assert conn.writes and all('print("DQ|"' in w for w in conn.writes)
 
 
 def test_unreleased_close_results_warn(caplog):

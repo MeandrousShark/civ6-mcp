@@ -237,6 +237,11 @@ async def _close_diplomacy_before_end_turn(gs: GameState) -> str | None:
     try:
         dav = await gs.close_diplomacy_view()
         log_diplomacy_view_close(dav, "pre-end-turn")
+        if dav.startswith("PENDING_REPLY"):
+            return await _stuck_reply_refusal(gs) or (
+                "Cannot end turn: an AI diplomacy reply is queued unprocessed; "
+                "the diplomacy view was left up so it is not orphaned."
+            )
     except Exception:
         log.debug("Pre-end-turn diplomacy view close failed", exc_info=True)
     return None

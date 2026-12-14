@@ -180,3 +180,81 @@ def test_pre_end_turn_cleanup_rechecks_after_the_war_cleanup(tmp_path, monkeypat
     out = asyncio.run(et._close_diplomacy_before_end_turn(gs))
     assert out is not None and out.startswith("Cannot end turn: an AI diplomacy reply")
     assert conn.state_calls == 0
+
+
+class StatesConn(TradeConn):
+    """Injects the reply while the game states are being (re)loaded."""
+
+    def __init__(self, csv, on_call: int = 1) -> None:
+        super().__init__()
+        self.csv = csv
+        self.on_call = on_call
+        self.ensure_calls = 0
+        self.ingame_closes = 0
+
+    async def ensure_game_states(self):
+        self.ensure_calls += 1
+        if self.ensure_calls == self.on_call:
+            with open(self.csv, "a") as fh:
+                fh.write(PENDING_ROW)
+
+    async def execute_write(self, lua, timeout=5.0):
+        if "/InGame/DiplomacyActionView" in lua and "DAV" in lua:
+            self.ingame_closes += 1
+        return await super().execute_write(lua, timeout)
+
+
+def test_a_reply_arriving_during_ensure_game_states_blocks_the_trade_cleanup_view_close(tmp_path):
+    csv = _csv(tmp_path)
+    conn = StatesConn(csv)
+    gs = _gs(conn, csv)
+    gs.arm_diplomacy_watch("g1")
+    # a zero delay, so the only chance to catch the reply is inside the helper
+    out = asyncio.run(gs._close_diplomacy_view_after(3, delay=0))
+    assert out is not None and "still queued unprocessed" in out
+    assert conn.state_calls == 0 and conn.ingame_closes == 0
+
+
+def test_a_reply_arriving_during_ensure_game_states_blocks_the_pre_end_turn_view_close(tmp_path):
+    csv = _csv(tmp_path)
+    conn = StatesConn(csv, on_call=1)
+    gs = _gs(conn, csv)
+    gs.arm_diplomacy_watch("g1")
+    # the guard in the view-close helper is the last line of defence: skip the
+    # explicit pre-check by calling the helper path directly
+    dav = asyncio.run(gs.close_diplomacy_view())
+    assert dav.startswith("PENDING_REPLY")
+    assert conn.state_calls == 0 and conn.ingame_closes == 0
+
+
+def test_the_view_close_helper_rechecks_before_each_retry_and_the_fallback():
+    from civ_mcp import game_lifecycle as gl
+
+    class Conn(TradeConn):
+        lua_states = {149: "DiplomacyActionView"}
+
+        async def execute_in_state(self, idx, lua, timeout=5.0):
+            self.state_calls += 1
+            return ["DAV|WRONG_STATE|x"]  # forces the fallback
+
+    conn = Conn()
+    asked = []
+
+    async def guard_after_first():
+        asked.append(1)
+        return len(asked) >= 2  # clean before the state close, pending before the fallback
+
+    out = asyncio.run(gl.close_diplomacy_view(conn, guard_after_first))  # type: ignore[arg-type]
+    assert out.startswith("PENDING_REPLY")
+    assert conn.state_calls == 1 and len(asked) == 2
+    assert not any("DiplomacyActionView" in w and "DAV" in w for w in conn.writes)
+
+
+def test_pre_end_turn_cleanup_refuses_when_the_reply_lands_inside_the_view_close(tmp_path):
+    csv = _csv(tmp_path)
+    conn = StatesConn(csv, on_call=1)
+    gs = _gs(conn, csv)
+    gs.arm_diplomacy_watch("g1")
+    out = asyncio.run(et._close_diplomacy_before_end_turn(gs))
+    assert out is not None and out.startswith("Cannot end turn: an AI diplomacy reply")
+    assert conn.state_calls == 0 and conn.ingame_closes == 0

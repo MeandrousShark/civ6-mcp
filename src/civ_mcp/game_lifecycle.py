@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 
 from civ_mcp import lua as lq
 from civ_mcp import tuner_client
@@ -15,9 +15,12 @@ log = logging.getLogger(__name__)
 
 
 DIPLOMACY_VIEW_STATE = "DiplomacyActionView"
+_PENDING_REPLY = "PENDING_REPLY|an AI reply is queued; the view was left up"
 
 
-async def close_diplomacy_view(conn: GameConnection) -> str:
+async def close_diplomacy_view(
+    conn: GameConnection, guard: Callable[[], Awaitable[bool]] | None = None
+) -> str:
     """Close the diplomacy screen through its own Close(), releasing its engine lock.
 
     Safe to call when nothing is open (returns ``IDLE``) and leaves a view
@@ -25,6 +28,10 @@ async def close_diplomacy_view(conn: GameConnection) -> str:
     view that was hidden while still initialized. Runs in the
     DiplomacyActionView Lua state; falls back to an InGame popup event when
     that state isn't known, which only works on a visible view.
+
+    ``guard`` returns True when a queued AI reply must not be orphaned. It is
+    awaited immediately before every close command (each state attempt and the
+    fallback); a True result returns ``PENDING_REPLY`` and sends nothing.
     """
     await conn.ensure_game_states()
     tried: set[int] = set()
@@ -34,16 +41,24 @@ async def close_diplomacy_view(conn: GameConnection) -> str:
         if idx is None or idx in tried:
             break
         tried.add(idx)
+        if guard is not None and await guard():
+            return _PENDING_REPLY
         lines = await conn.execute_in_state(idx, lq.build_close_diplomacy_view())
         result = lq.parse_close_diplomacy_view(lines)
         if not result.startswith(("WRONG_STATE", "UNKNOWN")):
             return result
         log.info("DiplomacyActionView state %d unusable: %s", idx, result)
+    if guard is not None and await guard():
+        return _PENDING_REPLY
     lines = await conn.execute_write(lq.build_close_diplomacy_view_ingame())
     return lq.parse_close_diplomacy_view(lines)
 
 
-async def dismiss_popup(conn: GameConnection, close_diplomacy: bool = True) -> str:
+async def dismiss_popup(
+    conn: GameConnection,
+    close_diplomacy: bool = True,
+    guard: Callable[[], Awaitable[bool]] | None = None,
+) -> str:
     """Dismiss any blocking popup or UI overlay in the game.
 
     Three-phase approach:
@@ -65,7 +80,7 @@ async def dismiss_popup(conn: GameConnection, close_diplomacy: bool = True) -> s
     # properly first (no-op when nothing is open or a session is pending).
     if close_diplomacy:
         try:
-            dav = await close_diplomacy_view(conn)
+            dav = await close_diplomacy_view(conn, guard)
             if dav.startswith("CLOSED"):
                 dismissed.append("DiplomacyActionView")
         except Exception as e:

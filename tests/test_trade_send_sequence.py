@@ -539,3 +539,54 @@ def test_a_built_deal_with_a_different_resource_duration_is_not_sent():
     assert "TERMS|THEM|RESOURCE|1|RESOURCE_WINE|10" in lines
     assert "BUILT_MISMATCH" in lines
     assert not any(c.startswith("Send") for c in _calls(lua))
+
+
+# ---------------------------------------------------------------------------
+# Unknown reads and ADJUSTED with nothing readable (QA round 3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reply", [[], ["NO_SESSION"], ["garbage"]])
+def test_an_empty_or_unrecognized_accept_reply_never_leads_to_proposed(reply):
+    conn = TradeConn()
+    conn.inspect_response = _accepted_on_inspect()
+    orig = conn.execute_write
+
+    async def execute_write(lua):
+        if 'print("ACCEPT_SENT|"' in lua:
+            return reply
+        return await orig(lua)
+
+    conn.execute_write = execute_write  # type: ignore[method-assign]
+    out = asyncio.run(_gs(conn).propose_trade(3, GOLD_10, []))
+    assert out.startswith("Error:") and "empty or not recognized" in out
+    assert conn.sends == ["inspect"]  # no PROPOSED
+
+
+def test_an_explicit_no_incoming_still_allows_the_proposed_fallback():
+    conn = TradeConn()
+    conn.inspect_response = _accepted_on_inspect()
+    conn.incoming = False
+    conn.response = [response_event("REJECTED", "AI_REFUSE_DEAL", PROPOSED)]
+    out = asyncio.run(_gs(conn).propose_trade(3, GOLD_10, []))
+    assert out.startswith("REJECTED|") and conn.sends == ["inspect", "propose"]
+
+
+def test_adjusted_with_no_incoming_terms_is_a_counter_on_the_inspect_path():
+    conn = TradeConn()
+    conn.inspect_response = [response_event("ADJUSTED", "NONE", INSPECT)]
+    conn.incoming = False
+    out = asyncio.run(_gs(conn).propose_trade(3, GOLD_10, []))
+    assert out.startswith("COUNTER|"), out
+    assert "unreadable" in out
+    assert conn.sends == ["inspect"] and "accept" not in conn.steps
+
+
+def test_adjusted_with_no_incoming_terms_is_a_counter_after_proposed():
+    conn = TradeConn()
+    conn.inspect_response = _accepted_on_inspect()
+    conn.incoming = False
+    conn.response = [response_event("ADJUSTED", "NONE", PROPOSED)]
+    out = asyncio.run(_gs(conn).propose_trade(3, GOLD_10, []))
+    assert out.startswith("COUNTER|") and "unreadable" in out
+    assert conn.sends == ["inspect", "propose"] and "accept" not in conn.steps

@@ -1341,27 +1341,54 @@ class GameState:
             )
             if check is None:
                 return []
-            return self._stuck_statements(check)
+            return await self._stuck_statements(check)
         except Exception:
             log.debug("Pending statement check failed", exc_info=True)
             return []
 
-    def _stuck_statements(self, check: lq.QueueCheck) -> list[PendingStatement]:
+    async def _stuck_statements(self, check: lq.QueueCheck) -> list[PendingStatement]:
         """Pending AI statements for this check, from the rows that may count.
 
         Armed (same Lua state as the trade call that marked the log): rows
         written since the mark. Never marked in this process, but the Lua
-        state already has the trade recorder (so a trade call ran in this
-        game session, maybe from an earlier process): the current turn's rows
-        anywhere in the log. After a load (disarm) nothing earlier counts.
+        state already has the trade recorder (a trade call ran in this game
+        session, maybe from an earlier process): the current turn's rows
+        anywhere in the log, but only when the game itself backs them up for
+        that AI (an open or queued session, or a pending deal). The log keeps
+        rows across loads, so an old row alone only warns. After a load
+        (disarm) nothing earlier counts.
         """
         armed = self._diplo_gen is not None and check.gen == self._diplo_gen
         if armed:
             return self._diplo_log.pending_ai_statements(check.player, check.turn)
-        if not self._diplo_log.ever_marked and check.gen:
-            return self._diplo_log.pending_ai_statements(
-                check.player, check.turn, whole=True
-            )
+        if self._diplo_log.ever_marked or not check.gen:
+            return []
+        rows = self._diplo_log.pending_ai_statements(
+            check.player, check.turn, whole=True
+        )
+        if not rows:
+            return []
+        for player in sorted({r.from_player for r in rows}):
+            try:
+                lines = await self.conn.execute_write(lq.build_trade_diag(player))
+            except Exception:
+                log.debug("Pending reply corroboration failed", exc_info=True)
+                continue
+            diag = next((l for l in lines if l.startswith("DIAG|")), "")
+            fields = dict(f.split("=", 1) for f in diag[5:].split() if "=" in f)
+            sid = fields.get("session", "-1").lstrip("-")
+            if (
+                fields.get("pending_deal") == "true"
+                or fields.get("queued") == "true"
+                or (sid.isdigit() and int(fields["session"]) >= 0)
+            ):
+                return rows
+        log.warning(
+            "DiplomacyManager.csv shows a pending reply this turn (%s) but the game "
+            "shows no open session, queued session or pending deal; treating it as "
+            "stale and not blocking",
+            describe_pending(rows),
+        )
         return []
 
     async def diplomacy_queue_risk(self) -> QueueRisk | None:
@@ -1393,7 +1420,7 @@ class GameState:
                 if check is None:
                     return None
                 armed = self._diplo_gen is not None and check.gen == self._diplo_gen
-                stmt_rows = self._stuck_statements(check)
+                stmt_rows = await self._stuck_statements(check)
                 if check.open_sessions > 0 and not stmt_rows:
                     return None
                 csv_rows = (
@@ -2449,7 +2476,11 @@ class GameState:
         """Close (or recover) the diplomacy screen so its engine lock is released."""
         from civ_mcp.game_lifecycle import close_diplomacy_view
 
-        return await close_diplomacy_view(self.conn)
+        return await close_diplomacy_view(self.conn, self._reply_pending)
+
+    async def _reply_pending(self) -> bool:
+        """True while an AI reply is queued unprocessed (nothing may be closed)."""
+        return bool(await self.pending_ai_statements())
 
     async def _await_session_gone(
         self, player: int, own_only: bool = False, session_id: int | None = None
@@ -2641,6 +2672,8 @@ class GameState:
                 return await self._pending_reply_warning(player)
             result = await self.close_diplomacy_view()
             log_diplomacy_view_close(result, "after scripted session")
+            if result.startswith("PENDING_REPLY"):
+                return await self._pending_reply_warning(player)
         except Exception:
             log.debug("Diplomacy view close failed", exc_info=True)
         return None
@@ -2655,7 +2688,9 @@ class GameState:
 
         if close_diplomacy is None:
             close_diplomacy = not self._pending_end_turn
-        return await dismiss_popup(self.conn, close_diplomacy=close_diplomacy)
+        return await dismiss_popup(
+            self.conn, close_diplomacy=close_diplomacy, guard=self._reply_pending
+        )
 
     async def list_saves(self) -> str:
         """List available save files."""
@@ -2730,7 +2765,7 @@ _SESSION_WAIT_S = 3.0
 _QUEUE_SETTLE_POLLS = 6
 _QUEUE_SETTLE_S = 0.4
 
-_DAV_WARN_PREFIXES = ("SESSION_CHECK_FAILED", "UNKNOWN", "NOT_CLOSED", "ERROR")
+_DAV_WARN_PREFIXES = ("SESSION_CHECK_FAILED", "UNKNOWN", "NOT_CLOSED", "ERROR", "PENDING_REPLY")
 
 
 def log_diplomacy_view_close(result: str, where: str) -> None:

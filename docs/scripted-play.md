@@ -254,12 +254,16 @@ the exact terms of the deal this call built:
   real reference.
 - An ADJUSTED answer is always a counter, even when its terms match the
   built ones, and so is any incoming deal that differs: the call returns
-  `COUNTER|...` with its terms and accepts nothing (the screen's ADJUSTED
-  branch, lines 580-583, is a negotiation turn, not an acceptance). To take
+  `COUNTER|...` with its terms (or "terms unreadable" when the game left none)
+  and accepts nothing. This is our stricter policy, not the UI's: the screen
+  accepts an ADJUSTED answer when `AreWorkingDealsEqual` holds
+  (DiplomacyDealView.lua:537), but an ADJUSTED answer means the AI changed the
+  deal, so a human should look at it first. To take
   it, send the trade again with the counter's terms. The accept chunk cannot
   run without the built terms (it prints `ERR:NO_EXPECTED_TERMS` and sends
-  nothing), and a failed read of the incoming deal stops the call with an
-  error instead of looking like "nothing incoming".
+  nothing), and a failed or empty read of the incoming deal stops the call with an
+  error instead of looking like "nothing incoming" (only an explicit
+  `NO_INCOMING` line allows the PROPOSED second statement).
 - Only when INSPECT was accepted with nothing incoming does it send PROPOSED
   as a second statement; that answer is held to the same rule, and an AI that
   enacts the deal by itself is confirmed from state changes.
@@ -274,11 +278,14 @@ the exact terms of the deal this call built:
   Rows written since a trade call armed the watch count; the watch is not
   marked when the server starts, so if no trade call or load has marked it in
   this process (the MCP restarted with the game running) the current turn's
-  rows anywhere in the log count while the Lua recorder is installed. After a load
+  rows anywhere in the log count while the Lua recorder is installed, but only
+  block `end_turn` when the game backs them up for that AI (an open session, a
+  queued session or a pending deal); otherwise a warning is logged, since the
+  log survives loads and a same-turn reload can leave an old row behind. After a load
   nothing earlier counts. While such a reply is pending the trade flow keeps
   polling, and a pending check runs right before every CloseSession, close
   retry, deal clear and view close (the sweep lists sessions in Lua and closes
-  each from Python), as does the delayed diplomacy-view close (after its wait) and the pre-end-turn view close. Nothing is closed, and `end_turn` refuses before the sweep
+  each from Python), as does every diplomacy-view close command (the delayed close, the pre-end-turn close, and each state attempt and the InGame fallback inside the close helper). Nothing is closed, and `end_turn` refuses before the sweep
   and again after it. If it never clears, wait, answer it in the diplomacy
   screen, or reload the last autosave.
 - `CIV_MCP_DIPLOMACY_LOG` sets the CSV path; otherwise the newest of the

@@ -184,6 +184,17 @@ def test_stuck_reply_is_checked_before_the_sweep_and_screen_close():
     assert src.index("close_own_sessions()") < src.index("_close_diplomacy_before_end_turn(gs)")
 
 
+class DiagConn(TradeConn):
+    """Answers the per-player corroboration read with a canned DIAG line."""
+
+    diag = "DIAG|pending_deal=true incoming_items=2 session=9 queued=false"
+
+    async def execute_write(self, lua, timeout=5.0):
+        if 'print("DIAG|' in lua:
+            return [self.diag]
+        return await super().execute_write(lua, timeout)
+
+
 def test_a_stuck_reply_is_seen_after_an_mcp_restart_but_not_after_a_load(tmp_path, monkeypatch):
     # The row was written before this process ever armed the watch (MCP
     # restarted with the game running); the Lua recorder (gen g1) is installed.
@@ -191,7 +202,7 @@ def test_a_stuck_reply_is_seen_after_an_mcp_restart_but_not_after_a_load(tmp_pat
     csv = _csv(tmp_path)
     csv.write_text(HEADER + PENDING_ROW)
     monkeypatch.setenv("CIV_MCP_DIPLOMACY_LOG", str(csv))
-    conn = TradeConn()
+    conn = DiagConn()
     gs = GameState(conn)  # type: ignore[arg-type]
     out = asyncio.run(_end_turn_gate(gs))
     assert out is not None and out.startswith("Cannot end turn: an AI diplomacy reply")
@@ -204,4 +215,45 @@ def test_a_stuck_reply_is_seen_after_an_mcp_restart_but_not_after_a_load(tmp_pat
     assert asyncio.run(_end_turn_gate(gs)) is None
     # another turn's row is not seen by the blind scan
     csv.write_text(HEADER + PENDING_ROW.replace("70,", "69,", 1))
-    assert asyncio.run(_end_turn_gate(GameState(TradeConn()))) is None  # type: ignore[arg-type]
+    assert asyncio.run(_end_turn_gate(GameState(DiagConn()))) is None  # type: ignore[arg-type]
+
+
+def test_a_stale_row_without_game_state_behind_it_does_not_block_after_a_restart(
+    tmp_path, monkeypatch, caplog
+):
+    # Same-turn reload after a stuck reply, then a new trade, then an MCP
+    # restart: the old row is still in the log, but the game shows nothing.
+    csv = _csv(tmp_path)
+    csv.write_text(HEADER + PENDING_ROW)
+    monkeypatch.setenv("CIV_MCP_DIPLOMACY_LOG", str(csv))
+    for diag in (
+        "DIAG|pending_deal=false incoming_items=none session=-1 queued=false",
+        "DIAG|pending_deal=false incoming_items=? session=? queued=?",
+    ):
+        conn = DiagConn()
+        conn.diag = diag
+        gs = GameState(conn)  # type: ignore[arg-type]
+        with caplog.at_level("WARNING"):
+            assert asyncio.run(_end_turn_gate(gs)) is None
+        assert "treating it as stale" in caplog.text
+    # any one corroborating fact blocks again
+    for diag in (
+        "DIAG|pending_deal=true incoming_items=none session=-1 queued=false",
+        "DIAG|pending_deal=false incoming_items=none session=9 queued=false",
+        "DIAG|pending_deal=false incoming_items=none session=-1 queued=true",
+    ):
+        conn = DiagConn()
+        conn.diag = diag
+        gs = GameState(conn)  # type: ignore[arg-type]
+        assert asyncio.run(_end_turn_gate(gs)) is not None
+
+
+def test_the_armed_path_still_blocks_without_corroboration(tmp_path):
+    csv = _csv(tmp_path)
+    conn = DiagConn()
+    conn.diag = "DIAG|pending_deal=false incoming_items=none session=-1 queued=false"
+    gs = _gs(conn, csv)
+    gs.arm_diplomacy_watch("g1")
+    with open(csv, "a") as fh:
+        fh.write(PENDING_ROW)
+    assert asyncio.run(_end_turn_gate(gs)) is not None

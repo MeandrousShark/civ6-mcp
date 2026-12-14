@@ -592,7 +592,7 @@ async def _send_step(
 def _counter_result(name: str, lines: list[str]) -> str:
     we_give = [line.split("|", 1)[1] for line in lines if line.startswith("WEGIVE|")]
     they_give = [line.split("|", 1)[1] for line in lines if line.startswith("THEYGIVE|")]
-    terms = _terms(we_give, they_give) or "\nNo counter terms were readable."
+    terms = _terms(we_give, they_give) or "\nCounter terms unreadable (the game left no incoming terms)."
     return (
         f"COUNTER|{name} did not accept the proposal as made and countered; nothing "
         f"was accepted.{terms}\nSend the trade again with these terms to take it."
@@ -640,8 +640,17 @@ async def _accept_answer(
         )
     if any(line.startswith("TERMS_DIFFER|") for line in accept_lines):
         return _counter_result(name, accept_lines)
+    if any(line == "NO_INCOMING" for line in accept_lines):
+        # The only reply that means "nothing to accept". An ADJUSTED answer with
+        # nothing readable is still a counter, never an error or a proposal.
+        return None if accept else _counter_result(name, [])
     if not any(line.startswith("ACCEPT_SENT|") for line in accept_lines):
-        return None
+        # Empty output (a timed-out read) or anything unrecognized: the state is
+        # unknown, so nothing further is proposed or accepted.
+        raise TradeFlowError(
+            "the game's reply to the acceptance step was empty or not recognized "
+            f"({accept_lines[:3]!r}); nothing was accepted or proposed"
+        )
     we_give = [line.split("|", 1)[1] for line in accept_lines if line.startswith("WEGIVE|")]
     they_give = [line.split("|", 1)[1] for line in accept_lines if line.startswith("THEYGIVE|")]
     accept_seq = int(
@@ -738,10 +747,6 @@ async def _propose(
     )
     if done is not None:
         return done
-    if verdict == "ADJUSTED":
-        raise TradeFlowError(
-            f"{name} adjusted the deal but left no terms to read; nothing was accepted"
-        )
     # Accepted with nothing incoming to accept: propose it as the second
     # statement (the AI may enact our own terms itself).
 
