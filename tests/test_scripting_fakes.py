@@ -71,11 +71,16 @@ class FakeGS:
         self.gold = 500.0
         self.turn = 7
         self.production = [FakeOption("BUILDING_LIBRARY", 120), FakeOption("UNIT_SCOUT")]
+        self.levy_cost: int | None = 200  # None: unreadable
+        self.levy_breaks_overview = False  # the post-levy gold read fails
+        self.overview_fails = False
 
     async def get_game_identity(self):
         return ("rome", 42)
 
     async def get_game_overview(self) -> FakeOverview:
+        if self.overview_fails:
+            raise TimeoutError("no reply")
         return FakeOverview(turn=self.turn, gold=self.gold)
 
     async def get_units(self) -> list[FakeUnit]:
@@ -86,6 +91,11 @@ class FakeGS:
 
     async def list_city_production(self, city_id: int):
         return self.production
+
+    async def get_levy_cost(self, player_id: int) -> int:
+        if self.levy_cost is None:
+            raise ValueError("unreadable")
+        return self.levy_cost
 
     async def get_diary_snapshot(self):
         raise AssertionError("must not be reachable")
@@ -176,6 +186,12 @@ def make_tools(app: FakeApp) -> list[SimpleNamespace]:
         app.game.gold -= 30
         return "policies set"
 
+    async def levy_military(ctx, player_id: int) -> str:
+        calls.append(("levy_military", player_id))
+        app.game.gold -= 200
+        app.game.overview_fails = app.game.levy_breaks_overview
+        return "LEVIED"
+
     async def get_dedications(ctx) -> str:
         """Unannotated query."""
         calls.append(("get_dedications",))
@@ -215,6 +231,7 @@ def make_tools(app: FakeApp) -> list[SimpleNamespace]:
         (reject_great_person, None),
         (respond_to_trade, None),
         (set_policies, None),
+        (levy_military, None),
         (get_dedications, None),
         (set_flag, None),
         (end_turn, de),

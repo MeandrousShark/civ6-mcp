@@ -179,8 +179,61 @@ print("{SENTINEL}")
 
 
 def move_and_verify(civ: Any, unit_id: int, x: int, y: int) -> str:
-    """Issue a move and raise Abort if the game reports an error."""
+    """Issue a move and raise Abort if the game reports an error.
+
+    Refuses (Abort) units listed in the plan's user_units.
+    """
+    require_not_user_unit(civ, unit_id)
     res = civ.tool("unit_action", unit_id=unit_id, action="move", target_x=x, target_y=y)
     if str(res).lstrip().startswith("Error"):
         raise Abort(f"move {unit_id} to ({x},{y}) failed: {str(res)[:160]}")
     return res
+
+
+def user_units(civ: Any) -> set[int]:
+    """Unit ids the plan marks as user-controlled (cached on the client for the run).
+
+    Raises Abort if the plan can't be read, so the chain stops instead of
+    treating every unit as ours.
+    """
+    cached = getattr(civ, "_user_units", None)
+    if cached is not None:
+        return cached
+    ids: set[int] = set()
+    ident = getattr(civ, "identity", None)
+    if callable(ident):
+        from civ_mcp.scripting.orders import Plan
+
+        try:
+            ids = set(Plan.load(_get(ident(), "game_id"), strict=True).user_units)
+        except Exception as e:
+            raise Abort(f"could not read the plan's user_units: {e}") from e
+    try:
+        civ._user_units = ids
+    except AttributeError:
+        pass
+    return ids
+
+
+def confirmed_unit_ids(civ: Any) -> list[int] | None:
+    """Our unit ids from a read that confirmed it completed, else None.
+
+    get_unit_ids raises unless its end marker and count arrive, so a timed-out
+    or partial reply never looks like "no units".
+    """
+    try:
+        return [int(u) for u in civ.q("get_unit_ids")]
+    except Exception:
+        return None
+
+
+def require_not_user_unit(civ: Any, unit_id: int) -> None:
+    """Abort the chain if the user drives this unit by hand."""
+    if int(unit_id) in user_units(civ):
+        raise Abort(f"unit {unit_id} is user-controlled (plan user_units)")
+
+
+def skip_rest(civ: Any, extra_exclude: Iterable[int] = ()) -> str:
+    """skip_remaining_units, leaving user-controlled units (and extra_exclude) alone."""
+    ids = sorted(user_units(civ) | {int(u) for u in extra_exclude})
+    return civ.tool("skip_remaining_units", exclude_ids=",".join(str(u) for u in ids))

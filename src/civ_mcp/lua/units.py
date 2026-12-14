@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 from civ_mcp.lua._helpers import (
     _LUA_RES_VISIBLE,
+    _LUA_ROYAL_SOCIETY,
     SENTINEL,
     UNSUPPORTED_PREFIX,
     _bail,
@@ -1393,6 +1394,10 @@ def build_project_production(unit_index: int) -> str:
 {_lua_get_unit(unit_index)}
 {_LUA_PROJECT_CMD}
 if cmdHash == nil then {_bail(UNSUPPORTED_PREFIX + "Builder project production (Royal Society) is not in this ruleset")} end
+{_LUA_ROYAL_SOCIETY}
+local civmcpRS = civmcpRoyalSociety(me)
+if civmcpRS == false then {_bail("ERR:NO_ROYAL_SOCIETY|Builder project production needs the Royal Society (BUILDING_GOV_SCIENCE) in the Government Plaza")} end
+if civmcpRS == nil then {_bail("ERR:ROYAL_SOCIETY_UNKNOWN|Could not confirm we have the Royal Society (BUILDING_GOV_SCIENCE); not dumping")} end
 local ux, uy = unit:GetX(), unit:GetY()
 local charges = unit:GetBuildCharges()
 if charges <= 0 then {_bail("ERR:NO_CHARGES|Unit has no build charges")} end
@@ -1506,6 +1511,124 @@ def parse_project_production_now(lines: list[str]) -> dict | None:
                     "current": p[3] == "1",
                     "charges": int(p[4]),
                 }
+            except ValueError:
+                return None
+    return None
+
+
+# Collects localized failure reasons from a CanStartCommand/Operation result table.
+_LUA_REASONS = """
+local function civmcpReasons(res)
+    local out = {}
+    if type(res) == "table" then
+        for _, v in pairs(res) do
+            if type(v) == "table" then
+                for _, m in pairs(v) do
+                    if type(m) == "string" and m ~= "" then out[#out + 1] = Locale.Lookup(m) end
+                end
+            elseif type(v) == "string" and v ~= "" then
+                out[#out + 1] = Locale.Lookup(v)
+            end
+        end
+    end
+    return (table.concat(out, "; "):gsub("|", "/"))
+end
+"""
+
+# unit_action action -> army (True) or corps (False)
+FORMATIONS = {"form_corps": False, "form_army": True}
+
+
+def build_form_formation(
+    unit_index: int,
+    army: bool,
+    target_x: int | None = None,
+    target_y: int | None = None,
+    target_unit_id: int | None = None,
+) -> str:
+    """InGame: merge a unit into this one as a corps or army.
+
+    Same calls as WorldInput.lua FormCorps/FormArmy: params PARAM_UNIT_PLAYER
+    and PARAM_UNIT_ID, UnitManager.CanStartCommand(unit, FORM_CORPS|FORM_ARMY,
+    params, true), then RequestCommand. Candidates are our other units on
+    (target_x, target_y) (Units.GetUnitsInPlotLayerID) or the one unit given.
+    On refusal prints the game's reasons and the legal partners from
+    UnitManager.GetCommandTargets(unit, cmd)[UnitCommandResults.UNITS].
+    Prints OK:SENT|partner_id|partner_name|formation before.
+    """
+    kind = "ARMY" if army else "CORPS"
+    if target_unit_id is not None:
+        pick = f"""
+local t = UnitManager.GetUnit(me, {lua_int(target_unit_id, "target_unit_id")} % 65536)
+if t == nil then {_bail("ERR:TARGET_NOT_FOUND|No unit of ours with that id")} end
+cands[1] = t
+"""
+    elif target_x is not None and target_y is not None:
+        tx, ty = lua_int(target_x, "target_x"), lua_int(target_y, "target_y")
+        pick = f"""
+for _, t in ipairs(Units.GetUnitsInPlotLayerID({tx}, {ty}, MapLayers.ANY)) do
+    if t:GetOwner() == me and t:GetID() ~= unit:GetID() then cands[#cands + 1] = t end
+end
+if #cands == 0 then {_bail(f"ERR:NO_TARGET|No other unit of ours at ({tx},{ty})")} end
+"""
+    else:
+        raise ValueError("form_corps/form_army need target_x/target_y or target_unit_id")
+    return f"""
+{_lua_get_unit(unit_index)}
+{_LUA_REASONS}
+local cmd = UnitCommandTypes.FORM_{kind}
+if cmd == nil then {_bail(UNSUPPORTED_PREFIX + f"Forming a {kind.lower()} is not in this ruleset")} end
+local cands = {{}}
+{pick}
+local why = {{}}
+for _, t in ipairs(cands) do
+    local p = {{}}
+    p[UnitCommandTypes.PARAM_UNIT_PLAYER] = t:GetOwner()
+    p[UnitCommandTypes.PARAM_UNIT_ID] = t:GetID()
+    local ok, res = UnitManager.CanStartCommand(unit, cmd, p, true)
+    if ok then
+        local nm = Locale.Lookup(t:GetName()):gsub("|", "/")
+        local before = unit:GetMilitaryFormation()
+        UnitManager.RequestCommand(unit, cmd, p)
+        print("OK:SENT|" .. t:GetID() .. "|" .. nm .. "|" .. before)
+        print("{SENTINEL}")
+        return
+    end
+    local r = civmcpReasons(res)
+    why[#why + 1] = Locale.Lookup(t:GetName()) .. ": " .. (r ~= "" and r or "the game refused it")
+end
+local legal = {{}}
+pcall(function()
+    local tr = UnitManager.GetCommandTargets(unit, cmd)
+    for _, c in ipairs((tr and tr[UnitCommandResults.UNITS]) or {{}}) do
+        local u2 = Players[me]:GetUnits():FindID(c.id)
+        if u2 then legal[#legal + 1] = Locale.Lookup(u2:GetName()) .. " #" .. u2:GetID() .. " (" .. u2:GetX() .. "," .. u2:GetY() .. ")" end
+    end
+end)
+local tail = #legal > 0 and (" Legal partners: " .. table.concat(legal, ", ")) or " No legal partners right now (same unit type, same formation level, adjacent, needs the civic)."
+local body = (table.concat(why, "; ") .. "." .. tail):gsub("[|\\n]", " ")
+print("ERR:CANNOT_FORM|" .. body)
+print("{SENTINEL}")
+"""
+
+
+def build_formation_readback(unit_index: int) -> str:
+    """InGame: FORMATION|now|corps|army (GetMilitaryFormation, as in WorldTracker.lua)."""
+    return f"""
+local me = Game.GetLocalPlayer()
+local unit = UnitManager.GetUnit(me, {int(unit_index)})
+local now = unit and unit:GetMilitaryFormation() or -1
+print("FORMATION|" .. now .. "|" .. tostring(MilitaryFormationTypes.CORPS_FORMATION) .. "|" .. tostring(MilitaryFormationTypes.ARMY_FORMATION))
+print("{SENTINEL}")
+"""
+
+
+def parse_formation_readback(lines: list[str]) -> dict | None:
+    for line in lines:
+        p = line.split("|")
+        if p[0] == "FORMATION" and len(p) >= 4:
+            try:
+                return {"now": int(p[1]), "corps": int(p[2]), "army": int(p[3])}
             except ValueError:
                 return None
     return None
@@ -1810,6 +1933,106 @@ print("{SENTINEL}")
 """
 
 
+def build_pathing_estimates_query(pairs: list[tuple[int, int, int]]) -> str:
+    """InGame: turn estimates for many (unit_index, x, y) pairs in one call.
+
+    Same method as build_pathing_estimate_query (get_pathing_estimate):
+    UnitManager.GetMoveToPath (PiratesScenario_StartScript.lua:1149) and
+    GetReachableMovement (WorldView/SelectedUnit.lua:53), with reachable tiles
+    read once per unit. PEST|unit_index|x|y|turns per pair (-2 no moves, -1 unreachable
+    or unknown unit), then PESTEND|count.
+    """
+    rows = ", ".join(
+        f"{{{lua_int(u, 'unit_index')}, {lua_int(x, 'x')}, {lua_int(y, 'y')}}}" for u, x, y in pairs
+    )
+    return f"""
+local me = Game.GetLocalPlayer()
+local pairs_ = {{{rows}}}
+local reachBy = {{}}
+local n = 0
+for _, pr in ipairs(pairs_) do
+    local idx, tx, ty = pr[1], pr[2], pr[3]
+    local turns = -1
+    local unit = UnitManager.GetUnit(me, idx)
+    local plot = Map.GetPlot(tx, ty)
+    if unit ~= nil and plot ~= nil then
+        if unit:GetMovesRemaining() <= 0 then
+            turns = -2
+        else
+            local path = UnitManager.GetMoveToPath(unit, plot:GetIndex())
+            if path and #path > 0 then
+                local last = Map.GetPlotByIndex(path[#path])
+                if last:GetX() == tx and last:GetY() == ty then
+                    local rs = reachBy[idx]
+                    if rs == nil then
+                        rs = {{}}
+                        for _, p in ipairs(UnitManager.GetReachableMovement(unit) or {{}}) do rs[p] = true end
+                        reachBy[idx] = rs
+                    end
+                    local rc = 0
+                    for _, p in ipairs(path) do if rs[p] then rc = rc + 1 end end
+                    if rc >= #path then turns = 0 else turns = math.ceil((#path - rc) / math.max(rc, 1)) end
+                end
+            end
+        end
+    end
+    print("PEST|" .. idx .. "|" .. tx .. "|" .. ty .. "|" .. turns)
+    n = n + 1
+end
+print("PESTEND|" .. n)
+print("{SENTINEL}")
+"""
+
+
+def parse_pathing_estimates(lines: list[str]) -> list[dict]:
+    """[{unit_index, x, y, turns}]; ValueError unless PESTEND confirms every row."""
+    rows: list[dict] = []
+    end: int | None = None
+    for line in lines:
+        p = line.split("|")
+        if p[0] == "PEST" and len(p) >= 5:
+            rows.append(
+                {"unit_index": int(p[1]), "x": int(p[2]), "y": int(p[3]), "turns": int(p[4])}
+            )
+        elif p[0] == "PESTEND" and len(p) >= 2:
+            end = int(p[1])
+    if end is None or end != len(rows):
+        raise ValueError(f"pathing batch incomplete ({len(rows)} rows, end {end})")
+    return rows
+
+
+def build_unit_ids_query() -> str:
+    """InGame: UID|unit_id for our units on the map (same filter as
+    build_units_query), then UIDEND|count so a cut-off reply is detectable."""
+    return f"""
+local me = Game.GetLocalPlayer()
+local n = 0
+for _, u in Players[me]:GetUnits():Members() do
+    if u:GetX() ~= -9999 then
+        print("UID|" .. u:GetID())
+        n = n + 1
+    end
+end
+print("UIDEND|" .. n)
+print("{SENTINEL}")
+"""
+
+
+def parse_unit_ids(lines: list[str]) -> list[int]:
+    """Our unit ids; ValueError unless UIDEND confirms the full list."""
+    ids: list[int] = []
+    end: int | None = None
+    for line in lines:
+        p = line.split("|")
+        if p[0] == "UID" and len(p) >= 2:
+            ids.append(int(p[1]))
+        elif p[0] == "UIDEND" and len(p) >= 2:
+            end = int(p[1])
+    if end is None or end != len(ids):
+        raise ValueError(f"unit id list incomplete ({len(ids)} ids, end {end})")
+    return ids
+
+
 def parse_pathing_estimate(lines: list[str]) -> PathingEstimate:
     """Parse PATH| and WAYPOINTS| output."""
     est = PathingEstimate(turns=0, total_tiles=0, reachable_this_turn=0, waypoints=[])
@@ -2026,6 +2249,14 @@ local function plotBlockedState(plot)
     return nil
 end
 local function clean(s) local r = tostring(s):gsub("|", "/") return r end
+-- Antiquity sites and shipwrecks (RESOURCECLASS_ARTIFACT) are Archaeologist work
+local function artifactAt(plot)
+    local r = plot:GetResourceType()
+    if r < 0 or not pRes:IsResourceVisible(r) then return nil end
+    local info = GameInfo.Resources[r]
+    if info and info.ResourceClassType == "RESOURCECLASS_ARTIFACT" then return info.ResourceType end
+    return nil
+end
 
 -- Scan city territory for tasks
 local seen = {}
@@ -2041,7 +2272,13 @@ for _, city in pCities:Members() do
             seen[key] = true
             local plot = Map.GetPlot(px, py)
             local state = plot and plotBlockedState(plot) or nil
-            if plot and plot:GetOwner() == me and (not plot:IsWater() or state == "submerged") and not plot:IsMountain() and not plotIsPark(plot) then
+            local artifact = plot and plot:GetOwner() == me and artifactAt(plot) or nil
+            if artifact then
+                local okA, oa = pcall(function() return Cities.GetPlotPurchaseCity(plot) end)
+                local aName = cityName
+                if okA and oa ~= nil and oa:GetOwner() == me then aName = clean(Locale.Lookup(oa:GetName())) end
+                print("TASK|archaeology|" .. px .. "," .. py .. "|ARCHAEOLOGIST|" .. artifact:gsub("RESOURCE_", "") .. "|artifact|" .. aName .. "|-1|999")
+            elseif plot and plot:GetOwner() == me and (not plot:IsWater() or state == "submerged") and not plot:IsMountain() and not plotIsPark(plot) then
                 local blocked = state ~= nil
                 local ownerName = cityName
                 local okC, oc = pcall(function() return Cities.GetPlotPurchaseCity(plot) end)

@@ -1,7 +1,7 @@
 [
   {
     "name": "get_builder_tasks",
-    "description": "Get a prioritized task board for all your builders.\n\n    Scans your territory for tiles needing improvements and matches them\n    with idle builders. Like the builder lens in the UI \u2014 shows what to\n    build where and which builder is closest.\n\n    Priority tiers:\n    - URGENT: Pillaged improvements (yield loss), unimproved strategic resources\n    - HIGH: Unimproved luxury/bonus resources\n    - NORMAL: Empty tiles that could benefit from farms/mines/lumber mills\n\n    Call this before issuing builder orders each turn.\n    ",
+    "description": "Get a prioritized task board for all your builders.\n\nScans your territory for tiles needing improvements and matches them\nwith idle builders. Like the builder lens in the UI \u2014 shows what to\nbuild where and which builder is closest.\n\nPriority tiers:\n- URGENT: Pillaged improvements (yield loss), unimproved strategic resources\n- HIGH: Unimproved luxury/bonus resources\n- NORMAL: Empty tiles that could benefit from farms/mines/lumber mills\n\nTasks are labeled with the city that owns the tile. National Park tiles\nare skipped. Flooded tiles (sea level rise) are listed separately under\nFLOODED: improvements there can't be built or repaired until the city has\na Flood Barrier. Tiles lost to the sea are listed under SUBMERGED. Don't\nsend builders to either.\n\nCall this before issuing builder orders each turn.\n",
     "parameters": {
       "properties": {},
       "title": "get_builder_tasksArguments",
@@ -15,7 +15,7 @@
   },
   {
     "name": "get_cities",
-    "description": "List all your cities with yields, population, production, growth, and loyalty.\n\n    Each city shows its id (needed for production commands).\n    Cities losing loyalty show warnings with flip timers.\n    ",
+    "description": "List all your cities with yields, population, production, growth, and loyalty.\n\nEach city shows its id (needed for production commands).\nCities losing loyalty show warnings with flip timers.\nAlso shows amenities have/need, project progress, and power have/need\nwith sources for cities that need power (plus coal/oil/uranium stock when\na city is short).\n",
     "parameters": {
       "properties": {},
       "title": "get_citiesArguments",
@@ -28,13 +28,50 @@
     "category": "query"
   },
   {
-    "name": "get_city_production",
-    "description": "List what a city can produce right now.\n\n    Args:\n        city_id: City ID (from get_cities output)\n\n    Returns available units, buildings, and districts with production costs.\n    Call this when a city finishes building or to decide what to produce next.\n    ",
+    "name": "get_citizen_audit",
+    "description": "Audit how each city's citizens are placed on tiles.\n\nArgs:\n    city_id: Limit to one city, by id or name (default: all cities)\n\nPer city: yield focus, population, food surplus, worked vs free tiles\n(district tiles ignored), the 2 worst unlocked worked tiles and 2 best\nfree tiles, and locked tiles. Tiles are scored as (food-2) + production + 0.5 gold +\nscience + 0.75 culture + 0.5 faith (a citizen eats 2 food). Flags SWAP\nwhen the best free tile beats the worst worked one, and cities whose\nfocus is not food+production. Fix with lock_tile or set_city_focus.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "City Id"
+        }
+      },
+      "title": "get_citizen_auditArguments",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false
+    },
+    "category": "query"
+  },
+  {
+    "name": "get_city_production",
+    "description": "List what a city can produce right now.\n\nArgs:\n    city_id: City ID (from get_cities output) or city name\n\nReturns available units, buildings, and districts with production costs.\nCall this when a city finishes building or to decide what to produce next.\n",
+    "parameters": {
+      "properties": {
+        "city_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         }
       },
       "required": [
@@ -51,7 +88,7 @@
   },
   {
     "name": "get_city_states",
-    "description": "List known city-states with envoy counts and types.\n\n    Shows envoy tokens available, each city-state's type (Scientific,\n    Industrial, etc.), how many envoys you've sent, and who is suzerain.\n    Use send_envoy to send an envoy.\n    ",
+    "description": "List known city-states with envoy counts and types.\n\nShows envoy tokens available, each city-state's type (Scientific,\nIndustrial, etc.), how many envoys you've sent, and who is suzerain.\nUse send_envoy to send an envoy.\n",
     "parameters": {
       "properties": {},
       "title": "get_city_statesArguments",
@@ -65,7 +102,7 @@
   },
   {
     "name": "get_diary",
-    "description": "Read diary entries for game memory.\n\n    Args:\n        last_n: Number of most recent entries to return (default 5, max 50).\n                Used when turn/from_turn/to_turn are not specified.\n        turn: Return the single entry for this turn number.\n        from_turn: Return entries from this turn onward (inclusive).\n        to_turn: Return entries up to this turn (inclusive).\n\n    Auto-detects the current game from the live connection. Each game has\n    its own diary file (keyed by civ + random seed).\n\n    Call this at the start of a session or after context compaction to\n    restore strategic memory from previous turns.\n    ",
+    "description": "Read diary entries for game memory.\n\nArgs:\n    last_n: Number of most recent entries to return (default 5, max 50).\n            Used when turn/from_turn/to_turn are not specified.\n    turn: Return the single entry for this turn number.\n    from_turn: Return entries from this turn onward (inclusive).\n    to_turn: Return entries up to this turn (inclusive).\n\nAuto-detects the current game from the live connection. Each game has\nits own diary file (keyed by civ + random seed).\n\nCall this at the start of a session or after context compaction to\nrestore strategic memory from previous turns.\n",
     "parameters": {
       "properties": {
         "last_n": {
@@ -121,7 +158,7 @@
   },
   {
     "name": "get_diplomacy",
-    "description": "Get diplomatic status with all known civilizations.\n\n    Shows diplomatic state (Friendly/Neutral/Unfriendly), relationship modifiers\n    with scores and reasons, grievances, delegations/embassies, and available\n    diplomatic actions you can take. Also shows visible enemy city details\n    (name, population, loyalty, walls).\n    ",
+    "description": "Get diplomatic status with all known civilizations.\n\nShows diplomatic state (Friendly/Neutral/Unfriendly), relationship modifiers\nwith scores and reasons, grievances, delegations/embassies, and available\ndiplomatic actions you can take. Also shows visible enemy city details\n(name, population, loyalty, walls), each met civ's nuclear stock and\nwhich met civs are at war with each other.\n",
     "parameters": {
       "properties": {},
       "title": "get_diplomacyArguments",
@@ -135,12 +172,19 @@
   },
   {
     "name": "get_district_advisor",
-    "description": "Show best tiles to place a district with adjacency bonuses.\n\n    Args:\n        city_id: City ID (from get_cities)\n        district_type: e.g. DISTRICT_CAMPUS, DISTRICT_HOLY_SITE, DISTRICT_INDUSTRIAL_ZONE\n\n    Returns valid placement tiles ranked by adjacency bonus.\n    Use set_city_production with target_x/target_y to build the district.\n    ",
+    "description": "Show best tiles to place a district with adjacency bonuses.\n\nArgs:\n    city_id: City ID (from get_cities) or city name\n    district_type: e.g. DISTRICT_CAMPUS, DISTRICT_HOLY_SITE, DISTRICT_INDUSTRIAL_ZONE\n\nReturns valid placement tiles ranked by adjacency bonus.\nUse set_city_production with target_x/target_y to build the district.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         },
         "district_type": {
           "title": "District Type",
@@ -162,7 +206,7 @@
   },
   {
     "name": "get_empire_resources",
-    "description": "Get a summary of all resources in and near your empire.\n\n    Shows owned resources (improved/unimproved) grouped by type,\n    and unclaimed resources near your cities.\n    ",
+    "description": "Get a summary of all resources in and near your empire.\n\nShows owned resources (improved/unimproved) grouped by type,\nand unclaimed resources near your cities.\n",
     "parameters": {
       "properties": {},
       "title": "get_empire_resourcesArguments",
@@ -176,7 +220,7 @@
   },
   {
     "name": "get_game_overview",
-    "description": "Get a high-level summary of the current game state.\n\n    Returns turn number, civilization, yields (gold/science/culture/faith),\n    current research and civic, and counts of cities and units.\n    Call this first to orient yourself.\n    ",
+    "description": "Get a high-level summary of the current game state.\n\nReturns turn number, civilization, yields (gold/science/culture/faith),\ncurrent research and civic, and counts of cities and units.\nCall this first to orient yourself.\n",
     "parameters": {
       "properties": {},
       "title": "get_game_overviewArguments",
@@ -190,7 +234,7 @@
   },
   {
     "name": "get_global_settle_advisor",
-    "description": "Find the best settle locations across the entire revealed map.\n\n    Unlike get_settle_advisor (which searches near a specific settler),\n    this scans all revealed land for the top 10 settle candidates.\n    Use this when deciding WHERE to send a settler, not just where to settle.\n    ",
+    "description": "Find the best settle locations across the entire revealed map.\n\nUnlike get_settle_advisor (which searches near a specific settler),\nthis scans all revealed land for the top 10 settle candidates.\nUse this when deciding WHERE to send a settler, not just where to settle.\n",
     "parameters": {
       "properties": {},
       "title": "get_global_settle_advisorArguments",
@@ -204,7 +248,7 @@
   },
   {
     "name": "get_governors",
-    "description": "Get governor status, appointed governors, and available types.\n\n    Shows governor points, currently appointed governors with assignments,\n    and governors available to appoint. Use appoint_governor to appoint one.\n    ",
+    "description": "Get governor status, appointed governors, and available types.\n\nShows governor points, currently appointed governors with assignments,\nand governors available to appoint. Use appoint_governor to appoint one.\n",
     "parameters": {
       "properties": {},
       "title": "get_governorsArguments",
@@ -218,7 +262,7 @@
   },
   {
     "name": "get_great_people",
-    "description": "See available Great People and recruitment progress.\n\n    Shows which Great People are available, their recruitment cost,\n    and which civilization (if any) is recruiting them.\n    ",
+    "description": "See available Great People and recruitment progress.\n\nShows which Great People are available, their recruitment cost,\nand which civilization (if any) is recruiting them. Abilities are the\ngame's own text; each person's individual_id is on their header line.\n",
     "parameters": {
       "properties": {},
       "title": "get_great_peopleArguments",
@@ -232,7 +276,7 @@
   },
   {
     "name": "get_map_area",
-    "description": "Get terrain info for tiles around a point.\n\n    Args:\n        center_x: X coordinate of center tile\n        center_y: Y coordinate of center tile\n        radius: How many tiles out from center (default 2, max 4)\n    ",
+    "description": "Get terrain info for tiles around a point.\n\nArgs:\n    center_x: X coordinate of center tile\n    center_y: Y coordinate of center tile\n    radius: How many tiles out from center (default 2, max 4)\n",
     "parameters": {
       "properties": {
         "center_x": {
@@ -264,7 +308,7 @@
   },
   {
     "name": "get_notifications",
-    "description": "Get all active game notifications.\n\n    Shows action-required items (need your decision) and informational\n    notifications. Action-required items include which MCP tool to use\n    to resolve them. Call this to check what needs attention without\n    ending the turn.\n    ",
+    "description": "Get all active game notifications.\n\nShows action-required items (need your decision) and informational\nnotifications. Action-required items include which MCP tool to use\nto resolve them. Call this to check what needs attention without\nending the turn.\n",
     "parameters": {
       "properties": {},
       "title": "get_notificationsArguments",
@@ -278,7 +322,7 @@
   },
   {
     "name": "get_pantheon_beliefs",
-    "description": "Get pantheon status and available beliefs for selection.\n\n    Shows current pantheon (if any), faith balance, and all available\n    pantheon beliefs with their bonuses. Use choose_pantheon to found one.\n    ",
+    "description": "Get pantheon status and available beliefs for selection.\n\nShows current pantheon (if any), faith balance, and all available\npantheon beliefs with their bonuses. Use choose_pantheon to found one.\n",
     "parameters": {
       "properties": {},
       "title": "get_pantheon_beliefsArguments",
@@ -292,7 +336,7 @@
   },
   {
     "name": "get_pathing_estimate",
-    "description": "Estimate how many turns a unit needs to reach a destination.\n\n    Args:\n        unit_id: The unit's composite ID (from get_units output)\n        target_x: Destination X coordinate\n        target_y: Destination Y coordinate\n\n    Returns estimated turns, path length, and reachable tiles this turn.\n    ",
+    "description": "Estimate how many turns a unit needs to reach a destination.\n\nArgs:\n    unit_id: The unit's composite ID (from get_units output)\n    target_x: Destination X coordinate\n    target_y: Destination Y coordinate\n\nReturns estimated turns, path length, and reachable tiles this turn.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -324,7 +368,7 @@
   },
   {
     "name": "get_pending_diplomacy",
-    "description": "Check for pending diplomacy encounters (e.g. first meeting with a civ).\n\n    Diplomacy encounters block turn progression. Call this if end_turn\n    reports the turn didn't advance. Returns any open sessions with their\n    dialogue text, visible buttons, and response guidance.\n    ",
+    "description": "Check for pending diplomacy encounters (e.g. first meeting with a civ).\n\nDiplomacy encounters block turn progression. Call this if end_turn\nreports the turn didn't advance. Returns any open sessions with their\ndialogue text, visible buttons, and response guidance.\n",
     "parameters": {
       "properties": {},
       "title": "get_pending_diplomacyArguments",
@@ -338,7 +382,7 @@
   },
   {
     "name": "get_pending_trades",
-    "description": "Check for pending trade deal offers from other civilizations.\n\n    Shows what each civ is offering and what they want in return.\n    Use respond_to_trade to accept or reject.\n    ",
+    "description": "Check for pending trade deal offers from other civilizations.\n\nShows what each civ is offering and what they want in return.\nUse respond_to_trade to accept or reject.\n",
     "parameters": {
       "properties": {},
       "title": "get_pending_tradesArguments",
@@ -352,7 +396,7 @@
   },
   {
     "name": "get_policies",
-    "description": "Get current government, policy slots, and available policies.\n\n    Shows current government type, each policy slot with its type and current\n    policy (if any), and all unlocked policies grouped by compatible slot type.\n    Wildcard slots accept any policy type.\n    ",
+    "description": "Get current government, policy slots, and available policies.\n\nShows current government type, each policy slot with its type and current\npolicy (if any), and all unlocked policies grouped by compatible slot type.\nWildcard slots accept any policy type.\n\nAlso says whether changing cards is free this turn (civic just completed\nor government just changed), marks cards made obsolete by a newer unlocked\ncard (the game strips those at turn end) and government-exclusive cards.\n",
     "parameters": {
       "properties": {},
       "title": "get_policiesArguments",
@@ -366,12 +410,19 @@
   },
   {
     "name": "get_purchasable_tiles",
-    "description": "List tiles a city can purchase with gold.\n\n    Args:\n        city_id: City ID (from get_cities)\n\n    Shows cost, terrain, and resources for each purchasable tile.\n    Tiles with luxury/strategic resources are listed first.\n    ",
+    "description": "List tiles a city can purchase with gold.\n\nArgs:\n    city_id: City ID (from get_cities) or city name\n\nShows cost, terrain, and resources for each purchasable tile.\nTiles with luxury/strategic resources are listed first.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         }
       },
       "required": [
@@ -388,7 +439,7 @@
   },
   {
     "name": "get_religion_spread",
-    "description": "Get per-city religion breakdown across all visible cities.\n\n    Shows which religion is majority in each city, follower counts,\n    and which religions are closest to religious victory.\n    ",
+    "description": "Get per-city religion breakdown across all visible cities.\n\nShows which religion is majority in each city, follower counts,\nand which religions are closest to religious victory.\n",
     "parameters": {
       "properties": {},
       "title": "get_religion_spreadArguments",
@@ -402,7 +453,7 @@
   },
   {
     "name": "get_settle_advisor",
-    "description": "List best settle locations near a settler unit.\n\n    Args:\n        unit_id: The settler's composite ID (from get_units output)\n\n    Scores locations by yields, water, defense, and resource value.\n    Returns top 5 candidates sorted by score.\n    ",
+    "description": "List best settle locations near a settler unit.\n\nArgs:\n    unit_id: The settler's composite ID (from get_units output)\n\nScores locations by yields, water, defense, and resource value.\nReturns top 5 candidates sorted by score.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -424,7 +475,7 @@
   },
   {
     "name": "get_spies",
-    "description": "List all your spy units with position, rank, city, and available missions.\n\n    Shows each spy's composite id (needed for spy_action), current location,\n    rank (Recruit/Agent/Special Agent/Senior Agent), XP, and which operations\n    are available at their current position.\n\n    Note: offensive missions only become available once the spy has physically\n    arrived in the target city. Use spy_action with action='travel' first.\n    ",
+    "description": "List all your spy units with position, rank, city, and available missions.\n\nShows each spy's composite id (needed for spy_action), current location,\nrank (Recruit/Agent/Special Agent/Senior Agent), XP, and which operations\nare available at their current position.\n\nNote: offensive missions only become available once the spy has physically\narrived in the target city. Use spy_action with action='travel' first.\nThe header shows spies vs spy capacity (N/M) and flags open slots.\n",
     "parameters": {
       "properties": {},
       "title": "get_spiesArguments",
@@ -438,7 +489,7 @@
   },
   {
     "name": "get_strategic_map",
-    "description": "Get fog-of-war boundaries and unclaimed resources across the map.\n\n    Shows how far explored territory extends from each city (in 6 directions),\n    highlighting directions that need exploration. Also lists unclaimed luxury\n    and strategic resources on revealed but unowned land.\n    ",
+    "description": "Get fog-of-war boundaries and unclaimed resources across the map.\n\nShows how far explored territory extends from each city (in 6 directions),\nhighlighting directions that need exploration. Also lists unclaimed luxury\nand strategic resources on revealed but unowned land.\n",
     "parameters": {
       "properties": {},
       "title": "get_strategic_mapArguments",
@@ -452,7 +503,7 @@
   },
   {
     "name": "get_tech_civics",
-    "description": "Get technology and civic research status.\n\n    Shows current research, current civic, turns remaining,\n    and lists of available technologies and civics to choose from.\n    ",
+    "description": "Get technology and civic research status.\n\nShows current research, current civic, turns remaining,\nand lists of available technologies and civics to choose from.\n",
     "parameters": {
       "properties": {},
       "title": "get_tech_civicsArguments",
@@ -465,8 +516,22 @@
     "category": "query"
   },
   {
+    "name": "get_tile_swap_audit",
+    "description": "Find tiles that another of your cities could work better.\n\nLists tiles owned by a city more than 3 tiles away (so it can't work them)\nthat another of your cities has within 3 tiles, with the tile yields\n(food/production/gold), resource, improvement, water and flooded flags,\nand whether the candidate city can swap it now. Use swap_tile to act.\n",
+    "parameters": {
+      "properties": {},
+      "title": "get_tile_swap_auditArguments",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false
+    },
+    "category": "query"
+  },
+  {
     "name": "get_trade_destinations",
-    "description": "List valid trade route destinations for a trader unit.\n\n    Args:\n        unit_id: The trader's composite ID (from get_units output)\n\n    Shows domestic and international destinations. Use unit_action\n    with action='trade_route' and target_x/target_y to start a route.\n    ",
+    "description": "List valid trade route destinations for a trader unit.\n\nArgs:\n    unit_id: The trader's composite ID (from get_units output)\n\nShows domestic and international destinations. Use unit_action\nwith action='trade_route' and target_x/target_y to start a route.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -488,7 +553,7 @@
   },
   {
     "name": "get_trade_options",
-    "description": "See what both sides can trade \u2014 like opening the trade screen.\n\n    Args:\n        other_player_id: The player ID (from get_diplomacy output)\n\n    Shows gold, resources, favor, open borders status, and alliance eligibility\n    for both you and the other civilization. Use before propose_trade to see\n    what's available.\n    ",
+    "description": "See what both sides can trade \u2014 like opening the trade screen.\n\nArgs:\n    other_player_id: The player ID (from get_diplomacy output)\n\nShows gold, resources, favor, open borders status, and alliance eligibility\nfor both you and the other civilization. Use before propose_trade to see\nwhat's available.\n",
     "parameters": {
       "properties": {
         "other_player_id": {
@@ -510,7 +575,7 @@
   },
   {
     "name": "get_trade_routes",
-    "description": "Get trade route capacity, active routes, and trader status.\n\n    Shows how many routes are active vs capacity, and lists all trader\n    units with their positions and whether they're idle or on a route.\n    ",
+    "description": "Get trade route capacity, active routes, and trader status.\n\nShows how many routes are active vs capacity, and lists all trader\nunits with their positions and whether they're idle or on a route.\n",
     "parameters": {
       "properties": {},
       "title": "get_trade_routesArguments",
@@ -524,7 +589,7 @@
   },
   {
     "name": "get_unit_promotions",
-    "description": "List available promotions for a unit.\n\n    Args:\n        unit_id: The unit's composite ID (from get_units output)\n\n    Shows promotions filtered by the unit's promotion class.\n    Only units with enough XP will have promotions available.\n    ",
+    "description": "List available promotions for a unit.\n\nArgs:\n    unit_id: The unit's composite ID (from get_units output)\n\nShows promotions filtered by the unit's promotion class.\nOnly units with enough XP will have promotions available.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -546,7 +611,7 @@
   },
   {
     "name": "get_units",
-    "description": "List all your units with position, type, movement, and health.\n\n    Each unit shows its id and idx (needed for action commands).\n    Consumed units (e.g. settlers that founded cities) are excluded.\n    ",
+    "description": "List all your units with position, type, movement, and health.\n\nEach unit shows its id and idx (needed for action commands).\nConsumed units (e.g. settlers that founded cities) are excluded.\n",
     "parameters": {
       "properties": {},
       "title": "get_unitsArguments",
@@ -560,7 +625,7 @@
   },
   {
     "name": "get_victory_progress",
-    "description": "Get victory condition progress for all civilizations.\n\n    Shows progress toward Science, Domination, Culture, Religious,\n    Diplomatic, and Score victories. Includes space race VP, diplomatic VP,\n    tourism vs domestic tourists, religion spread, capital ownership,\n    and military strength. Call every 20-30 turns to track the race.\n    ",
+    "description": "Get victory condition progress for all civilizations.\n\nShows progress toward Science, Domination, Culture, Religious,\nDiplomatic, and Score victories. Includes space race VP, diplomatic VP,\ntourism vs domestic tourists, religion spread, capital ownership,\nand military strength. Call every 20-30 turns to track the race.\n",
     "parameters": {
       "properties": {},
       "title": "get_victory_progressArguments",
@@ -574,12 +639,19 @@
   },
   {
     "name": "get_wonder_advisor",
-    "description": "Show best tiles to place a wonder with displacement cost analysis.\n\n    Args:\n        city_id: City ID (from get_cities output)\n        wonder_name: Wonder building type, e.g. BUILDING_CHICHEN_ITZA, BUILDING_ORSZAGHAZ\n\n    Returns valid placement tiles ranked by displacement cost (lowest = best):\n    tiles with no improvements or resources are preferred over productive tiles.\n    Also shows terrain, feature, river/coastal status, and any resources/improvements\n    that would be removed by placing the wonder there.\n    Use set_city_production with target_x/target_y to build the wonder.\n    ",
+    "description": "Show best tiles to place a wonder with displacement cost analysis.\n\nArgs:\n    city_id: City ID (from get_cities output) or city name\n    wonder_name: Wonder building type, e.g. BUILDING_CHICHEN_ITZA, BUILDING_ORSZAGHAZ\n\nReturns valid placement tiles ranked by displacement cost (lowest = best):\ntiles with no improvements or resources are preferred over productive tiles.\nAlso shows terrain, feature, river/coastal status, and any resources/improvements\nthat would be removed by placing the wonder there.\nUse set_city_production with target_x/target_y to build the wonder.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         },
         "wonder_name": {
           "title": "Wonder Name",
@@ -601,7 +673,7 @@
   },
   {
     "name": "get_world_congress",
-    "description": "Get World Congress status, active resolutions, and voting options.\n\n    Shows whether congress is in session, resolutions to vote on (with options A/B\n    and possible targets), turns until next session, and your diplomatic favor.\n    When in session, use queue_wc_votes to register votes before end_turn.\n    ",
+    "description": "Get World Congress status, active resolutions, and voting options.\n\nShows whether congress is in session, resolutions to vote on (with options A/B\nand possible targets), turns until next session, and your diplomatic favor.\nWhen in session, use queue_wc_votes to register votes before end_turn.\nLast session's results are listed separately and are not up for a vote.\nA special session (emergencies) lists proposals with sender/target ids,\nwhich vote directions are allowed and a warning for hostile emergencies\n(YES = war on the target); vote on those with vote_special_session.\n",
     "parameters": {
       "properties": {},
       "title": "get_world_congressArguments",
@@ -615,7 +687,7 @@
   },
   {
     "name": "list_saves",
-    "description": "List available save files (normal, autosave).\n\n    Returns indexed list of saves. Use load_save(save_index=N) to load one.\n    Call this before load_save to see what's available.\n    ",
+    "description": "List available save files (normal, autosave).\n\nReturns indexed list of saves. Use load_save(save_index=N) to load one.\nCall this before load_save to see what's available.\n",
     "parameters": {
       "properties": {},
       "title": "list_savesArguments",
@@ -629,7 +701,7 @@
   },
   {
     "name": "appoint_governor",
-    "description": "Appoint a new governor.\n\n    Args:\n        governor_type: e.g. GOVERNOR_THE_EDUCATOR (Pingala), GOVERNOR_THE_DEFENDER (Victor)\n\n    Requires available governor points. Use get_governors to see options.\n    ",
+    "description": "Appoint a new governor.\n\nArgs:\n    governor_type: e.g. GOVERNOR_THE_EDUCATOR (Pingala), GOVERNOR_THE_DEFENDER (Victor)\n\nRequires available governor points. Use get_governors to see options.\n",
     "parameters": {
       "properties": {
         "governor_type": {
@@ -651,7 +723,7 @@
   },
   {
     "name": "assign_governor",
-    "description": "Assign an appointed governor to a city.\n\n    Args:\n        governor_type: The governor type (from get_governors output)\n        city_id: The city ID (from get_cities output)\n\n    Governor must already be appointed. Takes several turns to establish.\n    ",
+    "description": "Assign an appointed governor to a city.\n\nArgs:\n    governor_type: The governor type (from get_governors output)\n    city_id: The city ID (from get_cities output) or city name\n\nGovernor must already be appointed. Takes several turns to establish.\n",
     "parameters": {
       "properties": {
         "governor_type": {
@@ -659,8 +731,15 @@
           "type": "string"
         },
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         }
       },
       "required": [
@@ -678,7 +757,7 @@
   },
   {
     "name": "change_government",
-    "description": "Switch to a different government type.\n\n    Args:\n        government_type: e.g. GOVERNMENT_CLASSICAL_REPUBLIC, GOVERNMENT_OLIGARCHY\n\n    Use get_policies to see current government. First switch after\n    unlocking a new tier is free (no anarchy).\n    ",
+    "description": "Switch to a different government type.\n\nArgs:\n    government_type: e.g. GOVERNMENT_CLASSICAL_REPUBLIC, GOVERNMENT_OLIGARCHY\n\nUse get_policies to see current government. First switch after\nunlocking a new tier is free (no anarchy).\n",
     "parameters": {
       "properties": {
         "government_type": {
@@ -700,7 +779,7 @@
   },
   {
     "name": "choose_dedication",
-    "description": "Choose a dedication/commemoration for the current era.\n\n    Args:\n        dedication_index: The index of the dedication (from get_dedications output)\n\n    Use get_dedications first to see available options and their bonuses.\n    ",
+    "description": "Choose a dedication/commemoration for the current era.\n\nArgs:\n    dedication_index: The index of the dedication (from get_dedications output)\n\nUse get_dedications first to see available options and their bonuses.\n",
     "parameters": {
       "properties": {
         "dedication_index": {
@@ -722,7 +801,7 @@
   },
   {
     "name": "choose_pantheon",
-    "description": "Found a pantheon with the specified belief.\n\n    Args:\n        belief_type: e.g. BELIEF_GOD_OF_THE_FORGE, BELIEF_DIVINE_SPARK\n\n    Use get_pantheon_beliefs first to see options. Requires enough faith\n    and no existing pantheon.\n    ",
+    "description": "Found a pantheon with the specified belief.\n\nArgs:\n    belief_type: e.g. BELIEF_GOD_OF_THE_FORGE, BELIEF_DIVINE_SPARK\n\nUse get_pantheon_beliefs first to see options. Requires enough faith\nand no existing pantheon.\n",
     "parameters": {
       "properties": {
         "belief_type": {
@@ -744,12 +823,19 @@
   },
   {
     "name": "city_action",
-    "description": "Issue a command to a city.\n\n    Args:\n        city_id: City ID (from get_cities output)\n        action: Currently supported: 'attack' (city ranged attack)\n        target_x: Target X coordinate (required for attack)\n        target_y: Target Y coordinate (required for attack)\n\n    For attack: city must have walls and not have fired this turn.\n    Range is 2 tiles from city center.\n\n    For captured/disloyal city decisions (city_id is ignored, uses pending city):\n    - 'keep': Keep the city (works for both captured and loyalty-flipped cities)\n    - 'reject': Reject/free a disloyal city (loyalty flip only)\n    - 'raze': Raze a captured city (military conquest only)\n    - 'liberate_founder': Liberate to original founder\n    - 'liberate_previous': Liberate to previous owner\n    ",
+    "description": "Issue a command to a city.\n\nArgs:\n    city_id: City ID (from get_cities output) or city name\n    action: Currently supported: 'attack' (city ranged attack)\n    target_x: Target X coordinate (required for attack)\n    target_y: Target Y coordinate (required for attack)\n\nFor attack: city must have walls and not have fired this turn.\nRange is 2 tiles from city center.\n\nFor captured/disloyal city decisions (city_id is ignored, uses pending city):\n- 'keep': Keep the city (works for both captured and loyalty-flipped cities)\n- 'reject': Reject/free a disloyal city (loyalty flip only)\n- 'raze': Raze a captured city (military conquest only)\n- 'liberate_founder': Liberate to original founder\n- 'liberate_previous': Liberate to previous owner\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         },
         "action": {
           "title": "Action",
@@ -795,7 +881,7 @@
   },
   {
     "name": "dismiss_popup",
-    "description": "Dismiss any blocking popup in the game UI.\n\n    Call this if you suspect a popup (e.g. historic moment, boost notification)\n    is blocking interaction.\n    ",
+    "description": "Dismiss any blocking popup in the game UI.\n\nCall this if you suspect a popup (e.g. historic moment, boost notification)\nis blocking interaction.\n",
     "parameters": {
       "properties": {},
       "title": "dismiss_popupArguments",
@@ -809,7 +895,7 @@
   },
   {
     "name": "form_alliance",
-    "description": "Form an alliance with another civilization.\n\n    Args:\n        other_player_id: The player ID (from get_diplomacy output)\n        alliance_type: One of: MILITARY, RESEARCH, CULTURAL, ECONOMIC, RELIGIOUS\n\n    Requires declared friendship and Diplomatic Service civic.\n    Use get_trade_options to check alliance eligibility first.\n    ",
+    "description": "Form an alliance with another civilization.\n\nArgs:\n    other_player_id: The player ID (from get_diplomacy output)\n    alliance_type: One of: MILITARY, RESEARCH, CULTURAL, ECONOMIC, RELIGIOUS\n\nRequires declared friendship and Civil Service civic.\nUse get_trade_options to check alliance eligibility first.\n",
     "parameters": {
       "properties": {
         "other_player_id": {
@@ -836,7 +922,7 @@
   },
   {
     "name": "found_religion",
-    "description": "Found a religion with a chosen name, follower belief, and founder belief.\n\n    Args:\n        religion_type: e.g. RELIGION_HINDUISM, RELIGION_BUDDHISM, RELIGION_ISLAM\n        follower_belief: e.g. BELIEF_WORK_ETHIC, BELIEF_CHORAL_MUSIC\n        founder_belief: e.g. BELIEF_STEWARDSHIP, BELIEF_CHURCH_PROPERTY\n\n    Requires your Great Prophet to have already activated on a Holy Site\n    (via UNITOPERATION_FOUND_RELIGION). Use get_religion_beliefs\n    first to see available options.\n    ",
+    "description": "Found a religion with a chosen name, follower belief, and founder belief.\n\nArgs:\n    religion_type: e.g. RELIGION_HINDUISM, RELIGION_BUDDHISM, RELIGION_ISLAM\n    follower_belief: e.g. BELIEF_WORK_ETHIC, BELIEF_CHORAL_MUSIC\n    founder_belief: e.g. BELIEF_STEWARDSHIP, BELIEF_CHURCH_PROPERTY\n\nRequires your Great Prophet to have already activated on a Holy Site\n(via UNITOPERATION_FOUND_RELIGION). Use get_religion_beliefs\nfirst to see available options.\n",
     "parameters": {
       "properties": {
         "religion_type": {
@@ -868,7 +954,7 @@
   },
   {
     "name": "get_dedications",
-    "description": "Get current era age, available dedications, and active ones.\n\n    Shows era score thresholds, whether you're in a Golden/Dark/Normal age,\n    and lists available dedication choices with their bonuses.\n    Use choose_dedication to select one when required.\n    ",
+    "description": "Get current era age, available dedications, and active ones.\n\nShows era score thresholds, whether you're in a Golden/Dark/Normal age,\nand lists available dedication choices with their bonuses.\nUse choose_dedication to select one when required.\n",
     "parameters": {
       "properties": {},
       "title": "get_dedicationsArguments",
@@ -882,7 +968,7 @@
   },
   {
     "name": "get_gp_advisor",
-    "description": "Show best cities to activate a Great Person, ranked by suitability.\n\n    Args:\n        unit_index: The Great Person unit's index (from get_units output).\n\n    Lists all cities with the matching district (e.g., campuses for Great Scientists),\n    showing which ones the GP can activate on, distance, city yield, and great work\n    slot availability for cultural GPs.\n    ",
+    "description": "Show best cities to activate a Great Person, ranked by suitability.\n\nArgs:\n    unit_index: The Great Person unit's index (from get_units output).\n\nLists all cities with the matching district (e.g., campuses for Great Scientists),\nshowing which ones the GP can activate on, distance, city yield, and great work\nslot availability for cultural GPs.\n",
     "parameters": {
       "properties": {
         "unit_index": {
@@ -904,7 +990,7 @@
   },
   {
     "name": "get_religion_beliefs",
-    "description": "Get religion founding status, available religions, and available beliefs.\n\n    Shows whether you've founded a religion, available religion types to choose,\n    and beliefs grouped by class (Follower, Founder, Enhancer, Worship).\n    Use found_religion to found a religion after your Great Prophet activates.\n    ",
+    "description": "Get religion founding status, available religions, and available beliefs.\n\nShows whether you've founded a religion, available religion types to choose,\nand beliefs grouped by class (Follower, Founder, Enhancer, Worship).\nUse found_religion to found a religion after your Great Prophet activates.\n",
     "parameters": {
       "properties": {},
       "title": "get_religion_beliefsArguments",
@@ -917,8 +1003,74 @@
     "category": "action"
   },
   {
+    "name": "levy_military",
+    "description": "Levy the military of a city-state you are suzerain of (costs gold).\n\nArgs:\n    player_id: The city-state's player ID (from get_city_states)\n\nThe city-state's units join you for a limited number of turns. Reports\nthe cost and the units granted; a refusal says why (not suzerain, levy\nalready active, not enough gold, at war with it).\n",
+    "parameters": {
+      "properties": {
+        "player_id": {
+          "title": "Player Id",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "player_id"
+      ],
+      "title": "levy_militaryArguments",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false
+    },
+    "category": "action"
+  },
+  {
+    "name": "lock_tile",
+    "description": "Lock or unlock a citizen on a tile (city screen's lock icon).\n\nArgs:\n    city_id: City ID or city name\n    x: Tile X coordinate\n    y: Tile Y coordinate\n    lock: True (default) to work and lock the tile, False to unlock it\n\nIdempotent: if the tile is already in the wanted state nothing is sent\n(result NOOP). Locking an unworked tile makes the city move a citizen\nthere (the game picks which one) and keeps it there; unlocking leaves the\ncitizen but lets the city governor move it again. Success is only\nreported once the game shows the wanted state, with the food surplus\nbefore and after. Use get_citizen_audit to find tiles worth locking.\n",
+    "parameters": {
+      "properties": {
+        "city_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
+        },
+        "x": {
+          "title": "X",
+          "type": "integer"
+        },
+        "y": {
+          "title": "Y",
+          "type": "integer"
+        },
+        "lock": {
+          "default": true,
+          "title": "Lock",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "city_id",
+        "x",
+        "y"
+      ],
+      "title": "lock_tileArguments",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false
+    },
+    "category": "action"
+  },
+  {
     "name": "patronize_great_person",
-    "description": "Buy a Great Person instantly with gold or faith.\n\n    Args:\n        individual_id: The individual's ID (from get_great_people output)\n        yield_type: YIELD_GOLD (default) or YIELD_FAITH\n\n    Costs shown in get_great_people output under \"Patronize:\".\n    Requires enough gold/faith to cover the cost.\n    ",
+    "description": "Buy a Great Person instantly with gold or faith.\n\nArgs:\n    individual_id: The individual's ID (from get_great_people output)\n    yield_type: YIELD_GOLD (default) or YIELD_FAITH\n\nCosts shown in get_great_people output under \"Patronize:\".\nRequires enough gold/faith to cover the cost.\n",
     "parameters": {
       "properties": {
         "individual_id": {
@@ -945,7 +1097,7 @@
   },
   {
     "name": "promote_governor",
-    "description": "Promote a governor with a new ability.\n\n    Args:\n        governor_type: The governor type (from get_governors output)\n        promotion_type: The promotion type (from get_governors output, shown under each governor)\n\n    Requires available governor points. Use get_governors to see available promotions.\n    ",
+    "description": "Promote a governor with a new ability.\n\nArgs:\n    governor_type: The governor type (from get_governors output)\n    promotion_type: The promotion type (from get_governors output, shown under each governor)\n\nRequires available governor points. Use get_governors to see available promotions.\n",
     "parameters": {
       "properties": {
         "governor_type": {
@@ -972,7 +1124,7 @@
   },
   {
     "name": "promote_unit",
-    "description": "Apply a promotion to a unit.\n\n    Args:\n        unit_id: The unit's composite ID (from get_units output)\n        promotion_type: e.g. PROMOTION_BATTLECRY, PROMOTION_TORTOISE\n\n    Use get_unit_promotions first to see available options.\n    ",
+    "description": "Apply a promotion to a unit.\n\nArgs:\n    unit_id: The unit's composite ID (from get_units output)\n    promotion_type: e.g. PROMOTION_BATTLECRY, PROMOTION_TORTOISE\n\nUse get_unit_promotions first to see available options.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -999,7 +1151,7 @@
   },
   {
     "name": "propose_peace",
-    "description": "Propose white peace to a civilization you're at war with.\n\n    Args:\n        other_player_id: The player ID (from get_diplomacy output)\n\n    Requires being at war and past the 10-turn war cooldown.\n    The AI may accept or reject based on war score and relationship.\n    ",
+    "description": "Propose white peace to a civilization you're at war with.\n\nArgs:\n    other_player_id: The player ID (from get_diplomacy output)\n\nRequires being at war and past the 10-turn war cooldown.\nThe AI may accept or reject based on war score and relationship.\n",
     "parameters": {
       "properties": {
         "other_player_id": {
@@ -1021,7 +1173,7 @@
   },
   {
     "name": "propose_trade",
-    "description": "Propose a trade deal to another civilization.\n\n    Args:\n        other_player_id: The player ID (from get_diplomacy output)\n        offer_gold: Lump sum gold to give them\n        offer_gold_per_turn: Gold per turn to give them (30-turn duration)\n        offer_resources: Comma-separated resource types to offer, e.g. \"RESOURCE_SILK,RESOURCE_TEA\"\n        offer_favor: Diplomatic favor to offer\n        offer_open_borders: True to offer our open borders\n        request_gold: Lump sum gold to request from them\n        request_gold_per_turn: Gold per turn to request (30-turn duration)\n        request_resources: Comma-separated resource types to request\n        request_favor: Diplomatic favor to request from them\n        request_open_borders: True to request their open borders\n        joint_war_target: Player ID of a third civ to declare joint war against\n        mode: \"send\" to commit the deal, \"test\" to preview AI's counter-offer without committing\n\n    Examples: Gift 100 gold: offer_gold=100. Trade silk for 3 gpt: offer_resources=\"RESOURCE_SILK\", request_gold_per_turn=3.\n    Mutual open borders: offer_open_borders=True, request_open_borders=True.\n    Test a deal first: mode=\"test\" to see what the AI thinks is fair, then mode=\"send\" to commit.\n    ",
+    "description": "Propose a trade deal to another civilization.\n\nArgs:\n    other_player_id: The player ID (from get_diplomacy output)\n    offer_gold: Lump sum gold to give them\n    offer_gold_per_turn: Gold per turn to give them (30-turn duration)\n    offer_resources: Comma-separated resource types to offer, e.g. \"RESOURCE_SILK,RESOURCE_TEA\"\n    offer_favor: Diplomatic favor to offer\n    offer_open_borders: True to offer our open borders\n    request_gold: Lump sum gold to request from them\n    request_gold_per_turn: Gold per turn to request (30-turn duration)\n    request_resources: Comma-separated resource types to request\n    request_favor: Diplomatic favor to request from them\n    request_open_borders: True to request their open borders\n    joint_war_target: Player ID of a third civ to declare joint war against\n    mode: \"send\" to commit the deal, \"test\" to preview AI's counter-offer without committing\n\nExamples: Gift 100 gold: offer_gold=100. Trade silk for 3 gpt: offer_resources=\"RESOURCE_SILK\", request_gold_per_turn=3.\nMutual open borders: offer_open_borders=True, request_open_borders=True.\nTest a deal first: mode=\"test\" to see what the AI thinks is fair, then mode=\"send\" to commit.\n",
     "parameters": {
       "properties": {
         "other_player_id": {
@@ -1103,12 +1255,19 @@
   },
   {
     "name": "purchase_item",
-    "description": "Purchase a unit or building instantly with gold or faith.\n\n    Args:\n        city_id: City ID (from get_cities output)\n        item_type: UNIT or BUILDING\n        item_name: e.g. UNIT_WARRIOR, BUILDING_MONUMENT\n        yield_type: YIELD_GOLD (default) or YIELD_FAITH\n\n    Costs gold/faith immediately. Use get_city_production to see what's available.\n    ",
+    "description": "Purchase a unit or building instantly with gold or faith.\n\nArgs:\n    city_id: City ID (from get_cities output) or city name\n    item_type: UNIT or BUILDING\n    item_name: e.g. UNIT_WARRIOR, BUILDING_MONUMENT\n    yield_type: YIELD_GOLD (default) or YIELD_FAITH\n\nCosts gold/faith immediately. Use get_city_production to see what's available.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         },
         "item_type": {
           "title": "Item Type",
@@ -1140,12 +1299,19 @@
   },
   {
     "name": "purchase_tile",
-    "description": "Buy a tile for a city with gold.\n\n    Args:\n        city_id: City ID\n        x: Tile X coordinate\n        y: Tile Y coordinate\n\n    Use get_purchasable_tiles first to see costs and options.\n    ",
+    "description": "Buy a tile for a city with gold.\n\nArgs:\n    city_id: City ID or city name\n    x: Tile X coordinate\n    y: Tile Y coordinate\n\nUse get_purchasable_tiles first to see costs and options.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         },
         "x": {
           "title": "X",
@@ -1172,7 +1338,7 @@
   },
   {
     "name": "queue_wc_votes",
-    "description": "Pre-configure World Congress votes for the upcoming session.\n\n    Args:\n        votes: JSON array of vote objects, e.g.\n            '[{\"hash\": -513644209, \"option\": 1, \"target\": 2, \"votes\": 5}]'\n            hash = resolution type hash (from get_world_congress)\n            option = 1 for A, 2 for B\n            target = player ID for PlayerType resolutions (from get_world_congress\n                     target list, e.g. [target=2] Portugal), or target value for\n                     non-player resolutions. The handler resolves to the correct\n                     0-based index at runtime.\n            votes = max votes to allocate (will use as many as favor allows)\n\n    Call this BEFORE end_turn when get_world_congress shows 0 turns until next\n    session. Registers an event handler that fires during WC processing and\n    casts your votes with the specified preferences.\n\n    If you don't call this, end_turn will pause at the World Congress session\n    and return control to you for interactive voting.\n    ",
+    "description": "Pre-configure World Congress votes for the upcoming session.\n\nArgs:\n    votes: JSON array of vote objects, e.g.\n        '[{\"hash\": -513644209, \"option\": 1, \"target\": 2, \"votes\": 5}]'\n        hash = resolution type hash (from get_world_congress)\n        option = 1 for A, 2 for B\n        target = player ID for PlayerType resolutions (from get_world_congress\n                 target list, e.g. [target=2] Portugal), or target value for\n                 non-player resolutions. The handler resolves to the correct\n                 0-based index at runtime.\n        votes = max votes to allocate (will use as many as favor allows)\n\nCall this BEFORE end_turn when get_world_congress shows 0 turns until next\nsession. Registers an event handler that fires during WC processing and\ncasts your votes with the specified preferences.\n\nIf you don't call this, end_turn will pause at the World Congress session\nand return control to you for interactive voting.\n",
     "parameters": {
       "properties": {
         "votes": {
@@ -1194,7 +1360,7 @@
   },
   {
     "name": "recruit_great_person",
-    "description": "Recruit a Great Person using accumulated GP points.\n\n    Args:\n        individual_id: The individual's ID (from get_great_people output, shown after ability)\n\n    Requires enough Great Person points for that class.\n    The GP spawns in your capital. Use get_great_people to check [CAN RECRUIT] status.\n    ",
+    "description": "Recruit a Great Person using accumulated GP points.\n\nArgs:\n    individual_id: The individual's ID (from get_great_people output, on the person's own line)\n\nRequires enough Great Person points for that class.\nThe GP spawns in your capital. Use get_great_people to check [CAN RECRUIT] status.\n",
     "parameters": {
       "properties": {
         "individual_id": {
@@ -1216,7 +1382,7 @@
   },
   {
     "name": "reject_great_person",
-    "description": "Pass on a Great Person (skip to the next one in that class).\n\n    Args:\n        individual_id: The individual's ID (from get_great_people output)\n\n    Costs faith. The next Great Person in that class becomes available.\n    Use when you don't want the current GP and want to save points for a better one.\n    ",
+    "description": "Pass on a Great Person (skip to the next one in that class).\n\nArgs:\n    individual_id: The individual's ID (from get_great_people output)\n\nCosts faith. The next Great Person in that class becomes available.\nUse when you don't want the current GP and want to save points for a better one.\n",
     "parameters": {
       "properties": {
         "individual_id": {
@@ -1238,7 +1404,7 @@
   },
   {
     "name": "respond_to_diplomacy",
-    "description": "Respond to a pending diplomacy encounter.\n\n    Args:\n        other_player_id: The player ID of the other civilization (from get_pending_diplomacy)\n        response: \"POSITIVE\" (friendly) or \"NEGATIVE\" (dismissive)\n\n    First meetings typically have 2-3 rounds. The tool automatically detects\n    and closes goodbye-phase sessions (where dialogue text stops changing).\n    If SESSION_CONTINUES is returned, send another response for the next round.\n    ",
+    "description": "Respond to a pending diplomacy encounter.\n\nArgs:\n    other_player_id: The player ID of the other civilization (from get_pending_diplomacy)\n    response: \"POSITIVE\" (friendly) or \"NEGATIVE\" (dismissive)\n\nFirst meetings typically have 2-3 rounds. The tool automatically detects\nand closes goodbye-phase sessions (where dialogue text stops changing).\nIf SESSION_CONTINUES is returned, send another response for the next round.\n",
     "parameters": {
       "properties": {
         "other_player_id": {
@@ -1265,7 +1431,7 @@
   },
   {
     "name": "respond_to_trade",
-    "description": "Accept or reject a pending trade deal.\n\n    Args:\n        other_player_id: The player ID of the civilization (from get_pending_trades)\n        accept: True to accept the deal, False to reject it\n\n    Use get_pending_trades first to see what's being offered.\n    ",
+    "description": "Accept or reject a pending trade deal.\n\nArgs:\n    other_player_id: The player ID of the civilization (from get_pending_trades)\n    accept: True to accept the deal, False to reject it\n\nUse get_pending_trades first to see what's being offered.\n",
     "parameters": {
       "properties": {
         "other_player_id": {
@@ -1292,7 +1458,7 @@
   },
   {
     "name": "send_diplomatic_action",
-    "description": "Send a proactive diplomatic action to another civilization.\n\n    Args:\n        other_player_id: The player ID (from get_diplomacy output)\n        action: One of: DIPLOMATIC_DELEGATION, DECLARE_FRIENDSHIP, DENOUNCE,\n                RESIDENT_EMBASSY, OPEN_BORDERS,\n                DECLARE_SURPRISE_WAR, DECLARE_FORMAL_WAR, DECLARE_HOLY_WAR,\n                DECLARE_LIBERATION_WAR, DECLARE_RECONQUEST_WAR,\n                DECLARE_PROTECTORATE_WAR, DECLARE_COLONIAL_WAR,\n                DECLARE_TERRITORIAL_WAR\n\n    Delegations cost 25 gold and can be rejected if the civ dislikes you.\n    Embassies require Writing tech. Use get_diplomacy to see available actions.\n    Surprise war is always available if not allied/friends. Other war types\n    (casus belli) require specific civics and conditions.\n    ",
+    "description": "Send a proactive diplomatic action to another civilization.\n\nArgs:\n    other_player_id: The player ID (from get_diplomacy output)\n    action: One of: DIPLOMATIC_DELEGATION, DECLARE_FRIENDSHIP, DENOUNCE,\n            RESIDENT_EMBASSY, OPEN_BORDERS,\n            DECLARE_SURPRISE_WAR, DECLARE_FORMAL_WAR, DECLARE_HOLY_WAR,\n            DECLARE_LIBERATION_WAR, DECLARE_RECONQUEST_WAR,\n            DECLARE_PROTECTORATE_WAR, DECLARE_COLONIAL_WAR,\n            DECLARE_TERRITORIAL_WAR\n\nDelegations cost 25 gold and can be rejected if the civ dislikes you.\nResident embassies require the Diplomatic Service civic and cost 50 gold.\nUse get_diplomacy to see available actions.\nSurprise war is always available if not allied/friends. Other war types\n(casus belli) require specific civics and conditions.\n",
     "parameters": {
       "properties": {
         "other_player_id": {
@@ -1319,7 +1485,7 @@
   },
   {
     "name": "send_envoy",
-    "description": "Send an envoy to a city-state.\n\n    Args:\n        player_id: The city-state's player ID (from get_city_states)\n\n    Requires available envoy tokens. Use get_city_states to see options.\n    ",
+    "description": "Send an envoy to a city-state.\n\nArgs:\n    player_id: The city-state's player ID (from get_city_states)\n\nRequires available envoy tokens. Use get_city_states to see options.\n",
     "parameters": {
       "properties": {
         "player_id": {
@@ -1341,12 +1507,19 @@
   },
   {
     "name": "set_city_focus",
-    "description": "Set a city's citizen yield priority.\n\n    Args:\n        city_id: City ID\n        focus: One of: food, production, gold, science, culture, faith, default\n               'default' clears all focus settings.\n\n    Cities automatically assign citizens to tiles. This biases the AI\n    toward the chosen yield type when assigning new citizens.\n    ",
+    "description": "Set a city's citizen yield priority.\n\nArgs:\n    city_id: City ID or city name\n    focus: One yield or a comma list, e.g. \"food,production\". Options:\n           food, production, gold, science, culture, faith, default.\n\nEvery listed yield is favored; any other favored yield is cleared.\nYields the city is set to ignore are left alone unless listed (then the\nignore is cleared) or you use 'default', which clears all focus settings.\nThe result is read back from the game.\n\nCities automatically assign citizens to tiles. This biases the AI\ntoward the chosen yield types when assigning citizens.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         },
         "focus": {
           "title": "Focus",
@@ -1368,12 +1541,19 @@
   },
   {
     "name": "set_city_production",
-    "description": "Set what a city should produce.\n\n    Args:\n        city_id: City ID (from get_cities output)\n        item_type: UNIT, BUILDING, DISTRICT, or PROJECT\n        item_name: e.g. UNIT_WARRIOR, BUILDING_MONUMENT, DISTRICT_CAMPUS, PROJECT_LAUNCH_EARTH_SATELLITE\n        target_x: X coordinate for district/wonder placement (required for districts \u2014 use get_district_advisor to find best tile)\n        target_y: Y coordinate for district/wonder placement\n\n    Tip: call get_cities first to see your cities and their IDs.\n    ",
+    "description": "Set what a city should produce.\n\nArgs:\n    city_id: City ID (from get_cities output) or city name\n    item_type: UNIT, BUILDING, DISTRICT, or PROJECT\n    item_name: e.g. UNIT_WARRIOR, BUILDING_MONUMENT, DISTRICT_CAMPUS, PROJECT_LAUNCH_EARTH_SATELLITE\n    target_x: X coordinate for district/wonder placement (required for districts \u2014 use get_district_advisor to find best tile)\n    target_y: Y coordinate for district/wonder placement\n\nTip: call get_cities first to see your cities and their IDs.\n",
     "parameters": {
       "properties": {
         "city_id": {
-          "title": "City Id",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
         },
         "item_type": {
           "title": "Item Type",
@@ -1424,7 +1604,7 @@
   },
   {
     "name": "set_policies",
-    "description": "Set policy cards in government slots.\n\n    Args:\n        assignments: Comma-separated slot assignments, e.g.\n            \"0=POLICY_AGOGE,1=POLICY_URBAN_PLANNING\"\n            Slots not listed keep their current policy. Use NONE to\n            explicitly clear a slot (e.g. \"2=NONE\"). Use get_policies to\n            see available policies and slot indices.\n\n    Wildcard slots can accept any policy type. Military slots accept\n    military policies, economic slots accept economic policies, etc.\n    ",
+    "description": "Set policy cards in government slots.\n\nArgs:\n    assignments: Comma-separated slot assignments, e.g.\n        \"0=POLICY_AGOGE,1=POLICY_URBAN_PLANNING\"\n        Slots not listed keep their current policy. Use NONE to\n        explicitly clear a slot (e.g. \"2=NONE\"). Use get_policies to\n        see available policies and slot indices.\n\nWildcard slots can accept any policy type. Military slots accept\nmilitary policies, economic slots accept economic policies, etc.\nObsolete cards (a newer unlocked card replaces them) are refused.\n",
     "parameters": {
       "properties": {
         "assignments": {
@@ -1446,7 +1626,7 @@
   },
   {
     "name": "set_research",
-    "description": "Choose a technology or civic to research.\n\n    Args:\n        tech_or_civic: The type name, e.g. TECH_POTTERY or CIVIC_CRAFTSMANSHIP\n        category: \"tech\" or \"civic\" (default: tech)\n\n    Tip: call get_tech_civics first to see available options.\n    ",
+    "description": "Choose a technology or civic to research.\n\nArgs:\n    tech_or_civic: The type name, e.g. TECH_POTTERY or CIVIC_CRAFTSMANSHIP\n    category: \"tech\" or \"civic\" (default: tech)\n\nTip: call get_tech_civics first to see available options.\n",
     "parameters": {
       "properties": {
         "tech_or_civic": {
@@ -1473,9 +1653,15 @@
   },
   {
     "name": "skip_remaining_units",
-    "description": "Skip all units that still have moves remaining.\n\n    Useful after diplomacy encounters invalidate all standing orders.\n    Uses GameCore FinishMoves on each unit \u2014 fast, reliable, no async issues.\n    ",
+    "description": "Skip all units that still have moves remaining.\n\nUseful after diplomacy encounters invalidate all standing orders.\nUses GameCore FinishMoves on each unit: fast, reliable, no async issues.\n\nArgs:\n    exclude_ids: Comma-separated unit ids to leave alone (e.g. \"12,40\"),\n        for units you are still moving yourself. They keep their moves\n        and still block end_turn until you act on them.\n",
     "parameters": {
-      "properties": {},
+      "properties": {
+        "exclude_ids": {
+          "default": "",
+          "title": "Exclude Ids",
+          "type": "string"
+        }
+      },
       "title": "skip_remaining_unitsArguments",
       "type": "object"
     },
@@ -1487,7 +1673,7 @@
   },
   {
     "name": "spy_action",
-    "description": "Send a spy to a city or launch a spy mission.\n\n    Args:\n        unit_id: The spy's composite ID (from get_spies output)\n        action: 'travel' to move spy to a city, or a mission type to launch a mission.\n            Mission types: COUNTERSPY, GAIN_SOURCES, SIPHON_FUNDS, STEAL_TECH_BOOST,\n            SABOTAGE_PRODUCTION, GREAT_WORK_HEIST, RECRUIT_PARTISANS,\n            NEUTRALIZE_GOVERNOR, FABRICATE_SCANDAL\n        target_x: X coordinate of the target city tile\n        target_y: Y coordinate of the target city tile\n\n    Travel notes:\n        - Valid targets: your own cities and city-states only.\n        - Allied civ cities are NOT valid travel targets.\n        - Travel is queued end-of-turn; spy position updates after turn ends.\n\n    Mission notes:\n        - Spy must be physically IN the target city to launch any offensive mission.\n        - Use 'travel' first, then end the turn, then launch the mission.\n        - COUNTERSPY defends your own city (spy must be in your city).\n        - get_spies shows which ops are available at the spy's current location.\n    ",
+    "description": "Send a spy to a city or launch a spy mission.\n\nArgs:\n    unit_id: The spy's composite ID (from get_spies output)\n    action: 'travel' to move spy to a city, or a mission type to launch a mission.\n        Mission types: COUNTERSPY, GAIN_SOURCES, SIPHON_FUNDS, STEAL_TECH_BOOST,\n        SABOTAGE_PRODUCTION, GREAT_WORK_HEIST, RECRUIT_PARTISANS,\n        NEUTRALIZE_GOVERNOR, FABRICATE_SCANDAL, DISRUPT_ROCKETRY (hits the rival Spaceport district)\n    target_x: X coordinate of the target city tile\n    target_y: Y coordinate of the target city tile\n\nTravel notes:\n    - Valid targets: your own cities and city-states only.\n    - Allied civ cities are NOT valid travel targets.\n    - Travel is queued end-of-turn; spy position updates after turn ends.\n\nMission notes:\n    - Spy must be physically IN the target city to launch any offensive mission.\n    - Use 'travel' first, then end the turn, then launch the mission.\n    - COUNTERSPY defends your own city (spy must be in your city).\n    - get_spies shows which ops are available at the spy's current location.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -1523,8 +1709,61 @@
     "category": "action"
   },
   {
+    "name": "swap_tile",
+    "description": "Move one of your tiles from another of your cities to this city (free).\n\nArgs:\n    city_id: City that should take the tile (id or name)\n    x: Tile X coordinate (omit x and y to list the tiles this city can take)\n    y: Tile Y coordinate\n\nWithout x/y, lists the swappable tiles and which city owns each now. With\nx/y, swaps the tile if it is a valid target and verifies the new owner.\nA National Park needs all 4 of its tiles owned by the same city; use this\nto pull the odd tile over. See get_tile_swap_audit for a whole-empire view.\n",
+    "parameters": {
+      "properties": {
+        "city_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "City Id"
+        },
+        "x": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "X"
+        },
+        "y": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Y"
+        }
+      },
+      "required": [
+        "city_id"
+      ],
+      "title": "swap_tileArguments",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false
+    },
+    "category": "action"
+  },
+  {
     "name": "unit_action",
-    "description": "Issue a command to a unit.\n\n    Args:\n        unit_id: The unit's composite ID (from get_units output)\n        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion\n        target_x: Target X coordinate (required for move/attack/trade_route/teleport)\n        target_y: Target Y coordinate (required for move/attack/trade_route/teleport)\n        improvement: Improvement type for builders (required for improve), e.g.\n            IMPROVEMENT_FARM, IMPROVEMENT_MINE, IMPROVEMENT_QUARRY,\n            IMPROVEMENT_PLANTATION, IMPROVEMENT_CAMP, IMPROVEMENT_PASTURE,\n            IMPROVEMENT_FISHING_BOATS, IMPROVEMENT_LUMBER_MILL\n\n    For move/attack: provide target_x and target_y.\n    For trade_route: provide target_x and target_y of destination city.\n    For teleport: provide target_x and target_y of destination city. Traders only, must be idle (not on active route).\n    For improve: provide improvement name. Builder must be on the tile.\n    For repair: repairs a pillaged improvement on the builder's current tile. No improvement name needed.\n    For remove_improvement: demolishes an intact improvement on the builder's current tile (e.g. to replace a farm with a mine). Costs one charge.\n    For activate: activates a Great Person on their matching district.\n    For sacrifice_charges: Royal Society builder sacrifice \u2014 spends ALL builder charges to boost a district project (2% of cost per charge). Builder must be on the district tile.\n    For spread_religion: spreads religion at current tile. Missionaries/Apostles only.\n    For build_route: builds road/railroad on current tile. Military Engineers only. No charges used; costs 1 Iron + 1 Coal per railroad tile.\n    For fortify/skip/found_city/automate/heal/alert/sleep/delete: no target needed.\n    heal = fortify until healed (auto-wake at full HP).\n    alert = sleep but auto-wake when enemy enters sight range.\n    delete = permanently disband the unit.\n    ",
+    "description": "Issue a command to a unit.\n\nArgs:\n    unit_id: The unit's composite ID (from get_units output)\n    action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, project_production (alias sacrifice_charges), teleport, spread_religion, form_corps, form_army\n    target_x: Target X coordinate (required for move/attack/trade_route/teleport)\n    target_y: Target Y coordinate (required for move/attack/trade_route/teleport)\n    target_unit_id: Partner unit id for form_corps/form_army (instead of target_x/target_y)\n    improvement: Improvement type for builders (required for improve), e.g.\n        IMPROVEMENT_FARM, IMPROVEMENT_MINE, IMPROVEMENT_QUARRY,\n        IMPROVEMENT_PLANTATION, IMPROVEMENT_CAMP, IMPROVEMENT_PASTURE,\n        IMPROVEMENT_FISHING_BOATS, IMPROVEMENT_LUMBER_MILL\n\nFor move/attack: provide target_x and target_y.\nFor trade_route: provide target_x and target_y of destination city.\nFor teleport: provide target_x and target_y of destination city. Traders only, must be idle (not on active route).\nFor improve: provide improvement name. Builder must be on the tile.\nFor repair: repairs a pillaged improvement on the builder's current tile. No improvement name needed.\nFor remove_improvement: demolishes an intact improvement on the builder's current tile (e.g. to replace a farm with a mine). Costs one charge.\nFor activate: activates a Great Person on their matching district.\nFor project_production (alias sacrifice_charges): Royal Society dump. Spends ALL\n    the builder's charges to add production to the project of the city that\n    owns the district the builder stands on. Once per city per turn. Reports\n    project progress before/after and charges left.\nFor spread_religion: spreads religion at current tile. Missionaries/Apostles only.\nFor form_corps/form_army: merges a unit of the same type (target_unit_id, or the\n    unit on target_x/target_y, adjacent) into this one. Needs Nationalism (corps)\n    or Mobilization (army); a refusal gives the game's reasons and the legal partners.\nFor build_route: builds road/railroad on current tile. Military Engineers only. No charges used; costs 1 Iron + 1 Coal per railroad tile.\nFor fortify/skip/found_city/automate/heal/alert/sleep/delete: no target needed.\nheal = fortify until healed (auto-wake at full HP).\nalert = sleep but auto-wake when enemy enters sight range.\ndelete = permanently disband the unit.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -1570,6 +1809,18 @@
           ],
           "default": null,
           "title": "Improvement"
+        },
+        "target_unit_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Unit Id"
         }
       },
       "required": [
@@ -1587,7 +1838,7 @@
   },
   {
     "name": "upgrade_unit",
-    "description": "Upgrade a unit to its next type (e.g. Slinger -> Archer).\n\n    Args:\n        unit_id: The unit's composite ID (from get_units output)\n\n    Requires the right technology, enough gold, and the unit must have\n    moves remaining. The unit's movement is consumed by upgrading.\n    ",
+    "description": "Upgrade a unit to its next type (e.g. Slinger -> Archer).\n\nArgs:\n    unit_id: The unit's composite ID (from get_units output)\n\nRequires the right technology, enough gold, and the unit must have\nmoves remaining. The unit's movement is consumed by upgrading.\n",
     "parameters": {
       "properties": {
         "unit_id": {
@@ -1608,8 +1859,40 @@
     "category": "action"
   },
   {
+    "name": "vote_special_session",
+    "description": "Vote on a World Congress special session (emergency proposals).\n\nUse when get_world_congress or end_turn reports a SPECIAL SESSION. These\nsessions cannot be pre-queued with queue_wc_votes.\n\nArgs:\n    votes: JSON list, e.g. '[{\"sender\": 3, \"target\": 5, \"votes\": 2}]'.\n        sender/target are the player ids shown in get_world_congress;\n        votes is signed: positive = up (YES), negative = down (NO).\n        Like the game's popup, a vote is required on every eligible\n        proposal (the error lists missing ones); use [] only when none\n        is eligible. Extra votes cost favor (cumulative table in\n        get_world_congress).\n    confirm_war: Required to up-vote a HOSTILE emergency (YES makes you\n        join and go to war with the target) or one whose terms could not\n        be confirmed. Refused otherwise.\n    submit: Submit and resume the congress after voting (default True).\n        Set False to send votes first and submit in a later call.\n\nCosts favor. Reads back favor spent and the remaining end-turn blocker.\n",
+    "parameters": {
+      "properties": {
+        "votes": {
+          "title": "Votes",
+          "type": "string"
+        },
+        "confirm_war": {
+          "default": false,
+          "title": "Confirm War",
+          "type": "boolean"
+        },
+        "submit": {
+          "default": true,
+          "title": "Submit",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "votes"
+      ],
+      "title": "vote_special_sessionArguments",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false
+    },
+    "category": "action"
+  },
+  {
     "name": "end_turn",
-    "description": "End the current turn.\n\n    Make sure you've moved all units, set production, and chosen research\n    before ending the turn.\n\n    All 5 reflection parameters are required and must be non-empty.\n    These form the per-turn diary \u2014 your persistent memory across sessions:\n        tactical: What happened this turn \u2014 combat, movements, improvements.\n        strategic: Current standing vs rivals \u2014 yields, city count, victory path.\n        tooling: Tool issues or observations. Write \"No issues\" if none.\n        planning: Concrete actions for the next 5-10 turns.\n        hypothesis: Predictions \u2014 enemy behavior, resource needs, timelines.\n\n    IMPORTANT: Reflections are recorded BEFORE the AI processes its turn.\n    Anything that surfaces after end_turn (diplomacy proposals, AI movements,\n    events reported in the turn result) belongs in the NEXT turn's diary.\n    If end_turn is blocked and you call it again after resolving the blocker,\n    the diary entry from the first call is kept \u2014 do not repeat reflections.\n    ",
+    "description": "End the current turn.\n\nMake sure you've moved all units, set production, and chosen research\nbefore ending the turn.\n\nAll 5 reflection parameters are required and must be non-empty.\nThese form the per-turn diary \u2014 your persistent memory across sessions:\n    tactical: What happened this turn \u2014 combat, movements, improvements.\n    strategic: Current standing vs rivals \u2014 yields, city count, victory path.\n    tooling: Tool issues or observations. Write \"No issues\" if none.\n    planning: Concrete actions for the next 5-10 turns.\n    hypothesis: Predictions \u2014 enemy behavior, resource needs, timelines.\n\nIMPORTANT: Reflections are recorded BEFORE the AI processes its turn.\nAnything that surfaces after end_turn (diplomacy proposals, AI movements,\nevents reported in the turn result) belongs in the NEXT turn's diary.\nIf end_turn is blocked and you call it again after resolving the blocker,\nthe diary entry from the first call is kept \u2014 do not repeat reflections.\n",
     "parameters": {
       "properties": {
         "tactical": {
@@ -1649,7 +1932,7 @@
   },
   {
     "name": "kill_game",
-    "description": "Kill the Civ 6 game process and wait for Steam to deregister.\n\n    Only kills Civ 6 processes. Waits ~10 seconds for Steam to deregister\n    so the game can be relaunched cleanly.\n    ",
+    "description": "Kill the Civ 6 game process and wait for Steam to deregister.\n\nOnly kills Civ 6 processes. Waits ~10 seconds for Steam to deregister\nso the game can be relaunched cleanly.\n",
     "parameters": {
       "properties": {},
       "title": "kill_gameArguments",
@@ -1663,7 +1946,7 @@
   },
   {
     "name": "launch_game",
-    "description": "Launch Civ 6 via Steam.\n\n    Starts the game and waits for the process to appear (~15-30 seconds).\n    The game will be at the main menu after launch \u2014 use load_save or\n    restart_and_load to load a specific save.\n\n    NOTE: FireTuner connection is NOT available at the main menu.\n    Only in-game MCP tools work after a save is loaded.\n    ",
+    "description": "Launch Civ 6 via Steam.\n\nStarts the game and waits for the process to appear (~15-30 seconds).\nThe game will be at the main menu after launch \u2014 use load_save or\nrestart_and_load to load a specific save.\n\nNOTE: FireTuner connection is NOT available at the main menu.\nOnly in-game MCP tools work after a save is loaded.\n",
     "parameters": {
       "properties": {},
       "title": "launch_gameArguments",
@@ -1677,7 +1960,7 @@
   },
   {
     "name": "load_game_save",
-    "description": "Load a save file by name. No need to call list_saves first.\n\n    Args:\n        save_name: Save name (e.g. \"0_MCP_0079\", \"0A_GROUND_CONTROL\",\n                   \"AutoSave_0221\", \"quicksave\"). A trailing \".Civ6Save\"\n                   is accepted and ignored.\n\n    Tries Lua-based loading first (fast, ~5s; needs a game in progress).\n    If that does not load the save, verifies the file exists on disk and\n    falls back to OCR menu navigation (~90s). When a game is in progress\n    the fallback kills and relaunches the game first.\n    ",
+    "description": "Load a save file by name. No need to call list_saves first.\n\nArgs:\n    save_name: Save name (e.g. \"0_MCP_0079\", \"0A_GROUND_CONTROL\",\n               \"AutoSave_0221\", \"quicksave\"). A trailing \".Civ6Save\"\n               is accepted and ignored.\n\nTries Lua-based loading first (fast, ~5s; needs a game in progress).\nIf that does not load the save, verifies the file exists on disk and\nfalls back to OCR menu navigation (~90s). When a game is in progress\nthe fallback kills and relaunches the game first.\n",
     "parameters": {
       "properties": {
         "save_name": {
@@ -1699,7 +1982,7 @@
   },
   {
     "name": "load_save",
-    "description": "Load a save file by index from the most recent list_saves() result.\n\n    Args:\n        save_index: Index number from list_saves output (1-based)\n\n    The game will reload entirely. Wait ~10 seconds after calling this,\n    then use get_game_overview to verify the loaded state.\n    ",
+    "description": "Load a save file by index from the most recent list_saves() result.\n\nArgs:\n    save_index: Index number from list_saves output (1-based)\n\nThe game will reload entirely. Wait ~10 seconds after calling this,\nthen use get_game_overview to verify the loaded state.\n",
     "parameters": {
       "properties": {
         "save_index": {
@@ -1721,7 +2004,7 @@
   },
   {
     "name": "load_save_from_menu",
-    "description": "Navigate the main menu to load a save via OCR-guided clicking.\n\n    Args:\n        save_name: Autosave name (e.g. \"AutoSave_0221\"). If not provided,\n                   loads the most recent autosave.\n\n    Requires the game to be running and at the main menu. Uses macOS Vision\n    OCR to find and click menu elements. Takes 30-90 seconds.\n\n    After loading, wait ~10 seconds then call get_game_overview to verify.\n\n    Requires pyobjc: uv pip install 'civ6-mcp[launcher]'\n    ",
+    "description": "Navigate the main menu to load a save via OCR-guided clicking.\n\nArgs:\n    save_name: Autosave name (e.g. \"AutoSave_0221\"). If not provided,\n               loads the most recent autosave.\n\nRequires the game to be running and at the main menu. Uses macOS Vision\nOCR to find and click menu elements. Takes 30-90 seconds.\n\nAfter loading, wait ~10 seconds then call get_game_overview to verify.\n\nRequires pyobjc: uv pip install 'civ6-mcp[launcher]'\n",
     "parameters": {
       "properties": {
         "save_name": {
@@ -1748,7 +2031,7 @@
   },
   {
     "name": "restart_and_load",
-    "description": "Full game recovery: kill, relaunch, and load a save.\n\n    Args:\n        save_name: Autosave name (e.g. \"AutoSave_0221\"). If not provided,\n                   loads the most recent autosave.\n\n    This is the recommended tool for recovering from game hangs (e.g. AI turn\n    processing stuck in infinite loop). Takes 60-120 seconds total:\n    1. Kills the game process\n    2. Waits for Steam to deregister (~10s)\n    3. Relaunches via Steam (~15-30s for process start + main menu)\n    4. Navigates menus via OCR to load the save (~30-60s)\n\n    After completion, wait ~10 seconds then call get_game_overview to verify.\n    ",
+    "description": "Full game recovery: kill, relaunch, and load a save.\n\nArgs:\n    save_name: Autosave name (e.g. \"AutoSave_0221\"). If not provided,\n               loads the most recent autosave.\n\nThis is the recommended tool for recovering from game hangs (e.g. AI turn\nprocessing stuck in infinite loop). Takes 60-120 seconds total:\n1. Kills the game process\n2. Waits for Steam to deregister (~10s)\n3. Relaunches via Steam (~15-30s for process start + main menu)\n4. Navigates menus via OCR to load the save (~30-60s)\n\nAfter completion, wait ~10 seconds then call get_game_overview to verify.\n",
     "parameters": {
       "properties": {
         "save_name": {
@@ -1775,7 +2058,7 @@
   },
   {
     "name": "run_lua",
-    "description": "Run arbitrary Lua code in the game. Advanced escape hatch \u2014 prefer built-in tools.\n\n    Args:\n        code: Lua code to execute. Use print() for output, end with print(\"---END---\").\n        context: \"gamecore\" (default) for read-only state queries.\n                 \"ingame\" for commands and UI-dependent queries.\n\n    Context differences:\n      gamecore: Players[], GameInfo.*, Map.*, Game.* \u2014 safe read-only access.\n                CANNOT use: UI.*, UnitManager.*, CityManager.*, notifications.\n      ingame:   All APIs including UI.*, UnitManager.*, CityManager.*.\n                Use for: moving units, setting research, diplomacy actions.\n\n    Always use print() for output (not return).\n    ",
+    "description": "Run arbitrary Lua code in the game. Advanced escape hatch \u2014 prefer built-in tools.\n\nArgs:\n    code: Lua code to execute. Use print() for output, end with print(\"---END---\").\n    context: \"gamecore\" (default) for read-only state queries.\n             \"ingame\" for commands and UI-dependent queries.\n\nContext differences:\n  gamecore: Players[], GameInfo.*, Map.*, Game.* \u2014 safe read-only access.\n            CANNOT use: UI.*, UnitManager.*, CityManager.*, notifications.\n  ingame:   All APIs including UI.*, UnitManager.*, CityManager.*.\n            Use for: moving units, setting research, diplomacy actions.\n\nAlways use print() for output (not return).\n",
     "parameters": {
       "properties": {
         "code": {

@@ -8,6 +8,7 @@ from civ_mcp.lua._helpers import (
     _ITEM_PARAM_MAP,
     _ITEM_TABLE_MAP,
     _LUA_COMPAT,
+    _LUA_ROYAL_SOCIETY,
     SENTINEL,
     UNSUPPORTED_PREFIX,
     _bail,
@@ -1042,6 +1043,210 @@ def parse_reactors(lines: list[str]) -> list[dict]:
         except (ValueError, IndexError):
             continue
     return out
+
+
+def build_city_names_query() -> str:
+    """Our cities as CITYNAME|id|name (for name lookups)."""
+    return f"""
+local me = Game.GetLocalPlayer()
+for _, c in Players[me]:GetCities():Members() do
+    local name = Locale.Lookup(c:GetName()):gsub("|", "/")
+    print("CITYNAME|" .. c:GetID() .. "|" .. name)
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_city_names(lines: list[str]) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for line in lines:
+        if not line.startswith("CITYNAME|"):
+            continue
+        p = line.split("|", 2)
+        try:
+            out.append((int(p[1]), p[2]))
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+def build_project_sites_query() -> str:
+    """InGame: cities building a project, the project's district tile, and builders.
+
+    SITE|city_id|city|project|progress|cost|x|y|note (x,y -1 without a district;
+    the district may be a unique replacement, GameInfo.DistrictReplaces).
+    OCC|city_id|unit_id|mine|is_builder|charges|moves for civilians on the tile.
+    ADJ|city_id|x|y for adjacent land tiles we own with no civilian or foreign unit.
+    ADJB|city_id|x|y|unit_id for such a tile whose only civilian is one of our
+    builders with charges (already staged there).
+    Moves print with "%.6g" so quarter moves (railroads) stay exact.
+    DIST|city_id|unit_id|d (Map.GetPlotDistance) and
+    BLD|unit_id|x|y|charges|moves|max_moves for each of our builders with charges
+    (GetMaxMoves as in UnitPanel.lua:2242).
+    RS|1, RS|0 or RS|? first: whether we have the Royal Society.
+    """
+    return f"""
+local me = Game.GetLocalPlayer()
+{_LUA_ROYAL_SOCIETY}
+local rs = civmcpRoyalSociety(me)
+print("RS|" .. (rs == true and "1" or (rs == false and "0" or "?")))
+local replaces = {{}}
+pcall(function()
+    for row in GameInfo.DistrictReplaces() do replaces[row.CivUniqueDistrictType] = row.ReplacesDistrictType end
+end)
+local function unitsAt(x, y)
+    local plot = Map.GetPlot(x, y)
+    if plot == nil then return {{}} end
+    return Units.GetUnitsInPlot(plot) or {{}}
+end
+local function isCivilian(u)
+    local e = GameInfo.Units[u:GetType()]
+    return e ~= nil and e.FormationClass == "FORMATION_CLASS_CIVILIAN"
+end
+local function isBuilder(u)
+    local e = GameInfo.Units[u:GetType()]
+    return e ~= nil and e.UnitType == "UNIT_BUILDER"
+end
+-- No foreign unit (our military can share the tile). Returns true when no
+-- civilian is there, or the id of our only civilian if it's a builder with charges.
+local function freeForBuilder(x, y)
+    local staged = nil
+    for _, u in ipairs(unitsAt(x, y)) do
+        if u:GetOwner() ~= me then return false end
+        if isCivilian(u) then
+            if staged ~= nil or not isBuilder(u) or u:GetBuildCharges() <= 0 then return false end
+            staged = u:GetID()
+        end
+    end
+    return staged or true
+end
+local builders = {{}}
+for _, u in Players[me]:GetUnits():Members() do
+    if isBuilder(u) and u:GetBuildCharges() > 0 and u:GetX() >= 0 then builders[#builders + 1] = u end
+end
+for _, c in Players[me]:GetCities():Members() do
+    local bq = c:GetBuildQueue()
+    local row = nil
+    pcall(function()
+        local h = bq:GetCurrentProductionTypeHash()
+        if h and h ~= 0 then row = GameInfo.Projects[h] end
+    end)
+    if row then
+        local cid = c:GetID()
+        local cname = Locale.Lookup(c:GetName()):gsub("|", "/")
+        local prog, cost = -1, -1
+        pcall(function()
+            prog = math.floor(bq:GetProjectProgress(row.Index) or 0)
+            cost = math.floor(bq:GetProjectCost(row.Index) or 0)
+        end)
+        local dx, dy, note = -1, -1, ""
+        local want = row.PrereqDistrict
+        if want == nil or want == "" then
+            note = "project has no district"
+        else
+            for _, d in c:GetDistricts():Members() do
+                local info = GameInfo.Districts[d:GetType()]
+                if info and (info.DistrictType == want or replaces[info.DistrictType] == want) and d:IsComplete() then
+                    dx, dy = d:GetX(), d:GetY()
+                    break
+                end
+            end
+            if dx < 0 then note = "no completed " .. want end
+        end
+        print("SITE|" .. cid .. "|" .. cname .. "|" .. row.ProjectType .. "|" .. prog .. "|" .. cost .. "|" .. dx .. "|" .. dy .. "|" .. note)
+        if dx >= 0 then
+            for _, u in ipairs(unitsAt(dx, dy)) do
+                if isCivilian(u) then
+                    print("OCC|" .. cid .. "|" .. u:GetID() .. "|" .. (u:GetOwner() == me and 1 or 0) .. "|" .. (isBuilder(u) and 1 or 0)
+                        .. "|" .. u:GetBuildCharges() .. "|" .. string.format("%.6g", u:GetMovesRemaining()))
+                end
+            end
+            for dir = 0, 5 do
+                local p = Map.GetAdjacentPlot(dx, dy, dir)
+                if p and p:GetOwner() == me and not p:IsWater() then
+                    local okI, imp = pcall(function() return p:IsImpassable() end)
+                    local free = (not (okI and imp)) and freeForBuilder(p:GetX(), p:GetY())
+                    if free == true then
+                        print("ADJ|" .. cid .. "|" .. p:GetX() .. "|" .. p:GetY())
+                    elseif free then
+                        print("ADJB|" .. cid .. "|" .. p:GetX() .. "|" .. p:GetY() .. "|" .. free)
+                    end
+                end
+            end
+            for _, u in ipairs(builders) do
+                print("DIST|" .. cid .. "|" .. u:GetID() .. "|" .. Map.GetPlotDistance(u:GetX(), u:GetY(), dx, dy))
+            end
+        end
+    end
+end
+for _, u in ipairs(builders) do
+    local maxMv = 0
+    pcall(function() maxMv = u:GetMaxMoves() end)
+    print("BLD|" .. u:GetID() .. "|" .. u:GetX() .. "|" .. u:GetY() .. "|" .. u:GetBuildCharges()
+        .. "|" .. string.format("%.6g", u:GetMovesRemaining()) .. "|" .. string.format("%.6g", maxMv))
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_project_sites(lines: list[str]) -> dict:
+    """{"sites": [...], "builders": [...]} from build_project_sites_query."""
+    sites: dict[int, dict] = {}
+    builders: list[dict] = []
+    royal: bool | None = None
+    for line in lines:
+        p = line.split("|")
+        try:
+            if p[0] == "RS" and len(p) >= 2:
+                royal = {"1": True, "0": False}.get(p[1])
+            elif p[0] == "SITE" and len(p) >= 9:
+                cid = int(p[1])
+                sites[cid] = {
+                    "city_id": cid,
+                    "city": p[2],
+                    "project": p[3],
+                    "progress": int(p[4]),
+                    "cost": int(p[5]),
+                    "x": int(p[6]) if int(p[6]) >= 0 else None,
+                    "y": int(p[7]) if int(p[6]) >= 0 else None,
+                    "note": "|".join(p[8:]),
+                    "occupants": [],
+                    "free_adjacent": [],
+                    "staged": [],
+                    "distances": {},
+                }
+            elif p[0] == "OCC" and len(p) >= 7 and int(p[1]) in sites:
+                sites[int(p[1])]["occupants"].append(
+                    {
+                        "unit_id": int(p[2]),
+                        "mine": p[3] == "1",
+                        "builder": p[4] == "1",
+                        "charges": int(p[5]),
+                        "moves": float(p[6]),
+                    }
+                )
+            elif p[0] == "ADJ" and len(p) >= 4 and int(p[1]) in sites:
+                sites[int(p[1])]["free_adjacent"].append([int(p[2]), int(p[3])])
+            elif p[0] == "ADJB" and len(p) >= 5 and int(p[1]) in sites:
+                sites[int(p[1])]["staged"].append(
+                    {"unit_id": int(p[4]), "x": int(p[2]), "y": int(p[3])}
+                )
+            elif p[0] == "DIST" and len(p) >= 4 and int(p[1]) in sites:
+                sites[int(p[1])]["distances"][str(int(p[2]))] = int(p[3])
+            elif p[0] == "BLD" and len(p) >= 6:
+                builders.append(
+                    {
+                        "unit_id": int(p[1]),
+                        "x": int(p[2]),
+                        "y": int(p[3]),
+                        "charges": int(p[4]),
+                        "moves": float(p[5]),
+                        "max_moves": float(p[6]) if len(p) >= 7 else 0.0,
+                    }
+                )
+        except (ValueError, IndexError):
+            continue
+    return {"sites": list(sites.values()), "builders": builders, "royal_society": royal}
 
 
 def reactor_at_risk(age: int, threshold: int) -> bool:

@@ -233,7 +233,17 @@ def _load_plan(civ: Civ) -> Any:
     game_id = civ.identity()["game_id"]
     if not paths.plan_path(game_id).exists():
         raise SystemExit(f"no plan for {game_id}; run `civ plan init`")
-    return orders, orders.Plan.load(game_id)
+    return orders, _strict_plan(game_id)
+
+
+def _strict_plan(game_id: str) -> Any:
+    """Plan that raises SystemExit if the file can't be read (user_units fail closed)."""
+    from civ_mcp.scripting import orders
+
+    try:
+        return orders.Plan.load(game_id, strict=True)
+    except orders.PlanError as e:
+        raise SystemExit(str(e)) from e
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
@@ -253,7 +263,76 @@ def cmd_plan(args: argparse.Namespace) -> int:
             print(f"plan created: {path}")
         return 0
     orders, plan = _load_plan(civ)
+    if args.action == "user-units":
+        return _plan_user_units(plan, args.rest)
     print(orders.render_plan(plan))
+    return 0
+
+
+def _plan_user_units(plan: Any, rest: list[str]) -> int:
+    """`civ plan user-units [list|add|remove] [ID ...]`."""
+    verb = rest[0] if rest else "list"
+    if verb not in ("list", "add", "remove"):
+        print(f"usage: civ plan user-units [list|add|remove] [ID ...], got {verb!r}", file=sys.stderr)
+        return 2
+    try:
+        ids = [int(x) for x in rest[1:]]
+    except ValueError:
+        print(f"unit ids must be integers: {rest[1:]}", file=sys.stderr)
+        return 2
+    if verb != "list" and not ids:
+        print(f"civ plan user-units {verb} needs at least one unit id", file=sys.stderr)
+        return 2
+    if verb == "add":
+        plan.user_units += [u for u in ids if u not in plan.user_units]
+        plan.save()
+    elif verb == "remove":
+        plan.user_units = [u for u in plan.user_units if u not in ids]
+        plan.save()
+    print("User units: " + (", ".join(str(u) for u in plan.user_units) or "none"))
+    return 0
+
+
+def cmd_skip(args: argparse.Namespace) -> int:
+    """Skip every unit with moves left except user-controlled units."""
+    from civ_mcp.scripting import orders
+
+    civ = _civ()
+    plan = _strict_plan(civ.identity()["game_id"])
+    if plan.user_units:
+        from civ_mcp.scripting import helpers
+
+        alive = helpers.confirmed_unit_ids(civ)
+        if alive is None:
+            print("Unit list not confirmed complete, keeping all user units")
+        dropped = orders.prune_user_units(plan, alive)
+        for line in dropped:
+            print(line)
+        if dropped and plan.path.exists():
+            plan.save()
+    keep = sorted(set(plan.user_units) | set(args.exclude or []))
+    if keep:
+        print("Leaving alone: " + ", ".join(str(u) for u in keep))
+    print(civ.tool("skip_remaining_units", exclude_ids=",".join(str(u) for u in keep)))
+    return 0
+
+
+def cmd_dump_projects(args: argparse.Namespace) -> int:
+    from civ_mcp.scripting import orders, projects
+
+    civ = _civ()
+    plan = _strict_plan(civ.identity()["game_id"])
+    keep_off = set(plan.user_units) | {int(k) for k in plan.unit_orders}
+    civ.begin_script(dry_run=args.dry_run, run_id=f"dump-projects-{int(time.time() * 1000)}")
+    lines: list[str] = []
+    try:
+        lines, _ = projects.dump_projects(
+            civ, max_turns=args.max_turns, dry_run=args.dry_run, exclude=keep_off
+        )
+    finally:
+        civ.end_script()
+    print("\n".join(lines))
+    print(civ.report())
     return 0
 
 
@@ -349,9 +428,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run-id")
     s.set_defaults(fn=cmd_run)
 
-    s = sub.add_parser("plan", help="show or init the plan file")
-    s.add_argument("action", nargs="?", default="show", choices=["show", "path", "init"])
+    s = sub.add_parser("plan", help="show or init the plan file, or edit user units")
+    s.add_argument(
+        "action", nargs="?", default="show", choices=["show", "path", "init", "user-units"]
+    )
+    s.add_argument("rest", nargs="*", help="user-units: list | add ID... | remove ID...")
     s.set_defaults(fn=cmd_plan)
+
+    s = sub.add_parser("skip", help="skip every unit with moves left, except user units")
+    s.add_argument("--exclude", type=int, nargs="*", help="more unit ids to leave alone")
+    s.set_defaults(fn=cmd_skip)
+
+    s = sub.add_parser(
+        "dump-projects", help="march builders to project districts and dump their charges"
+    )
+    s.add_argument("--dry-run", action="store_true", help="print the plan, send nothing")
+    s.add_argument("--max-turns", type=int, default=2, help="pathing limit (default 2)")
+    s.set_defaults(fn=cmd_dump_projects)
 
     s = sub.add_parser("orders", help="apply standing orders")
     s.add_argument("--dry-run", action="store_true")

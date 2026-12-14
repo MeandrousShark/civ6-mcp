@@ -15,6 +15,7 @@ import re
 from typing import TYPE_CHECKING
 
 from civ_mcp import lua as lq
+from civ_mcp.city_ref import as_city_id, resolve_city_ref
 from civ_mcp.connection import GameConnection
 from civ_mcp.run_id import safe_filename_part
 from civ_mcp.nukes import valid as nuke_watch_valid
@@ -181,6 +182,20 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
+    async def resolve_city_id(self, ref: int | str) -> int:
+        """City id from an id or one of our city names (ValueError if unknown)."""
+        cid = as_city_id(ref)
+        if cid is not None:
+            return cid
+        lines = await self.conn.execute_write(lq.build_city_names_query())
+        return resolve_city_ref(str(ref), lq.parse_city_names(lines))
+
+    async def get_project_sites(self) -> dict:
+        """Cities building a project, its district tile, and builders with charges."""
+        return lq.parse_project_sites(
+            await self.conn.execute_write(lq.build_project_sites_query())
+        )
+
     async def get_threat_scan(self) -> list[lq.ThreatInfo]:
         lines = await self.conn.execute_read(lq.build_threat_scan_query())
         threats = lq.parse_threat_scan_response(lines)
@@ -202,6 +217,23 @@ class GameState:
             lq.build_pathing_estimate_query(unit_index, target_x, target_y)
         )
         return lq.parse_pathing_estimate(lines)
+
+    async def get_pathing_estimates(self, pairs: str) -> list[dict]:
+        """Batch turn estimates; ``pairs`` is "unit_index:x:y,..." (ValueError if cut off)."""
+        rows = []
+        for item in pairs.split(","):
+            if item.strip():
+                u, x, y = (int(v) for v in item.split(":"))
+                rows.append((u, x, y))
+        if not rows:
+            return []
+        return lq.parse_pathing_estimates(
+            await self.conn.execute_write(lq.build_pathing_estimates_query(rows))
+        )
+
+    async def get_unit_ids(self) -> list[int]:
+        """Our unit ids, only when the reply confirms the full list (else ValueError)."""
+        return lq.parse_unit_ids(await self.conn.execute_write(lq.build_unit_ids_query()))
 
     async def get_space_race(self) -> list[dict]:
         from civ_mcp.space_race import fetch_space_race
@@ -758,6 +790,86 @@ class GameState:
         return (
             f"PROJECT_PRODUCTION_UNCONFIRMED|{head}, {what} after the request "
             f"({left}); check again before retrying"
+        )
+
+    async def form_formation(
+        self,
+        unit_index: int,
+        army: bool,
+        target_x: int | None = None,
+        target_y: int | None = None,
+        target_unit_id: int | None = None,
+    ) -> str:
+        """Form a corps or army; the result is read back from GetMilitaryFormation."""
+        lines = await self.conn.execute_write(
+            lq.build_form_formation(unit_index, army, target_x, target_y, target_unit_id)
+        )
+        kind = "ARMY" if army else "CORPS"
+        result = _action_result(lines)
+        if not result.startswith("SENT|"):
+            return result
+        p = result.split("|")
+        partner = f"{p[2]} #{p[1]}" if len(p) >= 3 else "partner"
+        want = kind.lower()
+        noun = "an army" if army else "a corps"
+        now = None
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            try:
+                now = lq.parse_formation_readback(
+                    await self.conn.execute_write(lq.build_formation_readback(unit_index))
+                )
+            except Exception:  # noqa: BLE001 - the command already went out
+                now = None
+                continue
+            if now and now["now"] == now[want]:
+                return f"FORMED_{kind}|merged {partner} into this unit, now {noun}"
+        return (
+            f"FORM_{kind}_UNCONFIRMED|request sent with {partner}, but the unit "
+            f"is not {noun} yet; check get_units before retrying"
+        )
+
+    async def get_levy_cost(self, player_id: int) -> int:
+        """Gold cost to levy this city-state's military (ValueError if unreadable)."""
+        cost = lq.parse_levy_cost(
+            await self.conn.execute_write(lq.build_levy_cost_query(player_id))
+        )
+        if cost is None:
+            raise ValueError(f"levy cost for player {player_id} unreadable")
+        return cost
+
+    async def levy_military(self, player_id: int) -> str:
+        """Levy a city-state's military; reports cost and the units granted."""
+        result = _action_result(await self.conn.execute_write(lq.build_levy_military(player_id)))
+        if not result.startswith("SENT|"):
+            return result
+        p = result.split("|")
+        name, cost, turns, mil, gold = p[1], p[2], p[3], p[4], p[6]
+        before = {int(i) for i in p[5].split(",") if i.strip()}
+        rb: dict = {"gold": None, "units": []}
+        units: list = []
+        for _ in range(6):
+            await asyncio.sleep(0.3)
+            try:
+                rb = lq.parse_levy_readback(
+                    await self.conn.execute_write(lq.build_levy_readback(player_id))
+                )
+            except Exception:  # noqa: BLE001 - the command already went out
+                continue
+            # Only units that didn't exist before the levy are levied units
+            units = [u for u in rb["units"] if u[0] not in before]
+            if units:
+                break
+        if not units:
+            return (
+                f"LEVY_UNCONFIRMED|{name}: request sent (cost {cost} gold, {mil} military "
+                "units), but no levied units showed up yet; check get_units before retrying"
+            )
+        listed = ", ".join(f"{n} ({x},{y})" for _, n, x, y in units)
+        spent = f", gold {gold} -> {rb['gold']}" if rb["gold"] is not None else ""
+        return (
+            f"LEVIED|{name}: {len(units)} unit(s) for {turns} turns, cost {cost} gold"
+            f"{spent}: {listed}"
         )
 
     async def build_route(self, unit_index: int) -> str:

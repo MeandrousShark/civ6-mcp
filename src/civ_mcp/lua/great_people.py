@@ -133,6 +133,17 @@ local function getAbility(ind)
     if #parts > 0 then return table.concat(parts, ", ") end
     return ""
 end
+-- The game's own ability text from the timeline entry, as GreatPeoplePopup.lua shows it
+local function gpText(t)
+    if t == nil then return "" end
+    t = tostring(t)
+    if t:sub(1, 4) == "LOC_" then
+        local ok, s = pcall(Locale.Lookup, t)
+        if ok and s then t = s end
+    end
+    t = t:gsub("%[NEWLINE%]", " "):gsub("%[%u[^%]]*%]", ""):gsub("|", "/"):gsub("%s+", " ")
+    return t:match("^%s*(.-)%s*$") or ""
+end
 for _, entry in ipairs(timeline) do
     if entry.Class ~= nil and entry.Individual ~= nil then
     local classInfo = GameInfo.GreatPersonClasses[entry.Class]
@@ -153,7 +164,15 @@ for _, entry in ipairs(timeline) do
         if pGP then
             myPoints = pGP:GetPointsTotal(entry.Class)
         end
-        local ability = getAbility(indivInfo)
+        local ability = gpText(entry.ActionEffectText)
+        local passive = gpText(entry.PassiveEffectText)
+        if ability ~= "" and (indivInfo.ActionCharges or 0) > 1 then
+            ability = ability .. " (" .. indivInfo.ActionCharges .. " charges)"
+        end
+        if passive ~= "" then
+            ability = (ability ~= "" and (ability .. " Passive: ") or "Passive: ") .. passive
+        end
+        if ability == "" then ability = getAbility(indivInfo):gsub("|", "/") end
         local goldCost = 0
         local faithCost = 0
         local canRecruit = false

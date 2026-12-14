@@ -25,11 +25,13 @@ from typing import Any
 
 from civ_mcp import game_lifecycle, heartbeat
 from civ_mcp.autosave import saves_work_on_this_platform
+from civ_mcp.city_ref import as_city_id
 from civ_mcp.connection import LuaError
 from civ_mcp.scripting import paths
 from civ_mcp.scripting.errors import DaemonError, RailsRefused
 from civ_mcp.scripting.rails import (
     PRE_SAVE_PREFIX,
+    PRICE_REQUIRED,
     Rails,
     fixed_price,
     is_spending,
@@ -399,10 +401,18 @@ class Dispatcher:
         fixed = fixed_price(name, params)
         if fixed is not None:
             return fixed
+        if name == "levy_military":
+            try:
+                return int(await self.gs.get_levy_cost(int(params["player_id"])))
+            except Exception:
+                return None
         if name != "purchase_item":
             return None
         try:
-            opts = await self.gs.list_city_production(int(params["city_id"]))
+            cid = as_city_id(params["city_id"])
+            if cid is None:
+                cid = await self.gs.resolve_city_id(params["city_id"])
+            opts = await self.gs.list_city_production(cid)
         except Exception:
             return None
         for o in opts:
@@ -451,6 +461,8 @@ class Dispatcher:
         destructive = bool(getattr(ann, "destructive_hint", False))
         rails = st.rails
         gold_before: float | None = None
+        priced = False
+        price: int | None = None
         if rails:
             reason = rails.block_reason(name, params, destructive)
             if reason:
@@ -459,9 +471,11 @@ class Dispatcher:
                 if rails.dry_run:
                     return rails.record_dry_run(name, params)
                 if rails.gold_cap is not None and is_spending(name, params):
-                    reason = rails.cap_reason(await self._price(name, params))
+                    price = await self._price(name, params)
+                    reason = rails.cap_reason(price, required=name in PRICE_REQUIRED)
                     if reason:
                         raise RailsRefused(rails.refuse(name, params, reason))
+                    priced = True
                     gold_before = await self._gold()
         await self._ensure_bound()
         hook = None
@@ -481,10 +495,13 @@ class Dispatcher:
                 await self._bind()
         if rails and not read_only:
             rails.record_action(name, params, result)
-            if gold_before is not None:
-                after = await self._gold()
-                if after is not None:
+            if priced:
+                after = await self._gold() if gold_before is not None else None
+                if gold_before is not None and after is not None:
                     rails.add_spend(gold_before - after)
+                elif price is not None and not str(result).startswith("Error"):
+                    # Balance unreadable: charge the known price, never 0
+                    rails.add_spend(price)
         self._record_call("tool", name, ms, st, started)
         return result
 

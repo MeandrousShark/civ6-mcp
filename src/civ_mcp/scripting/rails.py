@@ -25,8 +25,11 @@ SPENDING_TOOLS = frozenset(
         "change_government",
         "propose_trade",
         "respond_to_trade",
+        "levy_military",
     }
 )
+# Spending tools the cap refuses when their price can't be read (fail closed).
+PRICE_REQUIRED = frozenset({"levy_military"})
 FIXED_PRICES = {"DIPLOMATIC_DELEGATION": 25, "RESIDENT_EMBASSY": 50}
 FAITH = "YIELD_FAITH"
 
@@ -133,10 +136,15 @@ class Rails:
             return "reject_great_person is blocked in scripts"
         return None
 
-    def cap_reason(self, price: int | None) -> str | None:
-        """Gold cap check. ``price`` is the known cost, or None if unknown."""
+    def cap_reason(self, price: int | None, required: bool = False) -> str | None:
+        """Gold cap check. ``price`` is the known cost, or None if unknown.
+
+        With ``required`` an unknown price is refused under a cap.
+        """
         if self.gold_cap is None:
             return None
+        if price is None and required:
+            return f"gold cap {self.gold_cap} set and the price could not be read"
         if price is not None:
             if self.gold_spent + price > self.gold_cap:
                 return (

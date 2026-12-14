@@ -839,6 +839,8 @@ class PolicySlot:
     )
     current_policy: str | None
     current_policy_name: str | None
+    obsolete_by: str = ""  # newer card(s) that make the slotted card obsolete, "?" if unnamed
+    exclusive_to: list[str] = field(default_factory=list)  # government-exclusive card
 
 
 @dataclass
@@ -849,6 +851,9 @@ class PolicyInfo:
     name: str
     description: str
     slot_type: str  # compatible slot type
+    obsolete_by: str = ""  # newer unlocked card(s) that obsolete it, "?" if unnamed
+    exclusive_to: list[str] = field(default_factory=list)  # government-exclusive card
+    slottable: bool = True  # CanSlotPolicy allows some slot now
 
 
 @dataclass
@@ -859,6 +864,7 @@ class GovernmentStatus:
     government_type: str
     slots: list[PolicySlot] = field(default_factory=list)
     available_policies: list[PolicyInfo] = field(default_factory=list)
+    change: dict | None = None  # POLCHANGE flags (see parse_policies_response)
 
 
 @dataclass
@@ -1360,7 +1366,7 @@ class ReligionStatus:
 
 @dataclass
 class BuilderTask:
-    priority: str  # "urgent", "high", "normal", "flooded", "submerged"
+    priority: str  # "urgent", "high", "normal", "flooded", "submerged", "archaeology"
     x: int
     y: int
     improvement: str  # e.g. "IMPROVEMENT_MINE"
@@ -1371,8 +1377,9 @@ class BuilderTask:
     distance: int = 999
 
 
-# Tiles builders can't act on: flooded (needs a Flood Barrier) or lost to the sea.
-UNWORKABLE_PRIORITIES = ("flooded", "submerged")
+# Tiles builders can't act on: flooded (needs a Flood Barrier), lost to the sea,
+# or an antiquity site/shipwreck (Archaeologist work).
+UNWORKABLE_PRIORITIES = ("flooded", "submerged", "archaeology")
 
 
 @dataclass

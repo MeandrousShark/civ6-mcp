@@ -65,7 +65,10 @@ sessions.
 | `civ snapshot [--json]` | Turn-start report: overview, cities, units, threats, AI-turn diff, tripwires, hot zones |
 | `civ run FILE [--dry-run] [--gold-cap N] [--allow-destructive] [--no-save]` | Run a script with rails and print its report |
 | `civ plan [show\|path\|init]` | The per-game plan file (strategy + standing orders) |
+| `civ plan user-units [list\|add\|remove] [ID ...]` | Units the user drives by hand; orders, `civ skip` and `move_and_verify` leave them alone |
 | `civ orders [--dry-run]` | Apply standing orders (city queues, research, builders, marches) |
+| `civ skip [--exclude ID ...]` | Skip every unit with moves left except user units (drops user ids of units that are gone) |
+| `civ dump-projects [--dry-run] [--max-turns N]` | Needs the Royal Society (prints `SKIP: no Royal Society` otherwise). Plans all project cities at once: each builder with charges (reachable within N turns, default 2) goes to at most one city, fewest turns first, onto the project's district or a free tile next to it if a civilian holds it, and dumps all its charges (`unit_action project_production`) when it's on the tile with moves left. `--dry-run` prints the plan only |
 | `civ review` | Inputs for the 5-turn strategic review |
 | `civ stats [--game G] [--last N]` | Seconds per turn (model vs tool), calls per turn, city benchmarks |
 | `civ stats --tokens [--game G] [--last N] [--transcripts DIR] [--codex-logs DIR] [--gemini-logs DIR]` | Token usage per turn from Claude Code transcripts (main and subagents), codex and gemini logs; see below |
@@ -102,7 +105,8 @@ for u in civ.units():
   for that block only, records them, and lets the script continue.
 - Helpers (`civ_mcp.scripting.helpers`): `require`, `in_hot_zone`,
   `hot_zone_hits`, `wounded_exposed`, `siege_ring_gaps`, `river_safe_tiles`,
-  `move_and_verify`.
+  `move_and_verify` (refuses user units), `user_units`,
+  `require_not_user_unit`, `skip_rest` (skip_remaining_units minus user units).
 
 ### Rails
 
@@ -170,9 +174,21 @@ the Python fallback distance checks use.
 `strategy` section (victory shortlist with confidence and evidence, closing
 doors with deadlines, rival threats, commit window, review cadence) and
 standing orders (`city_queues`, `research_queue`, `civic_queue`,
-`builders: "auto"`, `unit_orders` with `march`/`fortify`/`alert`/`sleep`).
+`builders: "auto"`, `unit_orders` with `march`/`fortify`/`alert`/`sleep`,
+`user_units: [ids]`, `builders_to_projects: true|false`).
 Edit it directly; `civ orders` pops queue entries as they're used and re-sends
 marches every turn until the unit arrives.
+
+- `user_units`: `civ orders` and `civ skip` leave them alone (orders are kept)
+  and drop ids of units that no longer exist, with a note. Ids are only
+  dropped after a unit read that confirmed it completed; on a timeout or
+  partial reply every id stays.
+- A plan file that exists but can't be read or parsed stops `civ orders`,
+  `civ skip` and `civ dump-projects` instead of loading as an empty plan, so
+  user units are never skipped by accident.
+- `builders_to_projects`: `civ orders` runs the `civ dump-projects` pass
+  before builder tasks; builders it uses don't get tasks. It ignores hot
+  zones, so turn it off during a war near the project cities.
 
 ## Measuring
 
@@ -206,8 +222,8 @@ up the MCP server too.
 
 ## Known issues
 
-Open as of the end of the Rome game (T213). Fixes are planned in batches B and C
-(`docs/notes/batch-b-spec.md`).
+Open as of the end of the Rome game (T213); tool-fix batches B and C
+(December 2026) didn't cover these.
 
 - `assign_governor` can't target a city-state (for Amani); assign her in the
   game UI or with Lua where `PARAM_PLAYER_ONE` is the city-state's owner.
@@ -221,16 +237,16 @@ Open as of the end of the Rome game (T213). Fixes are planned in batches B and C
 - `get_world_congress` can't show the agenda before the session opens; read it
   with `Game.GetWorldCongress():GetResolutions(Game.GetLocalPlayer())`
   (InGame) the turn before (see `rules/lessons.md`).
-- `set_policies` accepts cards a newer card makes obsolete; the game strips
-  them at turn processing (see `rules/lessons.md`).
 - `get_builder_tasks` can suggest mines on forested or rainforest hills.
 - `Plan.load` crashes if `commit_window` in the plan file isn't an object.
 - `restart_and_load` and `kill_game` match the native Linux process names only.
 
 ## Dev notes
 
-- `docs/notes/batch-b-spec.md`: the next tool-fix batch (space, power,
-  amenities, nuke alarm, spy capacity), written as a coder brief.
-- `docs/notes/rome-endgame-turn.sh`: the turn helper used in the Rome endgame
-  (`start`/`finish` wrappers around snapshot, orders and a builder march).
-  Rome-specific coordinates; batch C turns its pieces into real `civ` commands.
+- `docs/notes/batch-b-spec.md` and `batch-c-spec.md`: the coder briefs for the
+  post-Rome tool-fix batches (B: space, power, amenities, nuke alarm, spy
+  capacity; C: user units, project dumps, city names, policy and Great People
+  info, corps and levies). Both shipped; kept as a record of the asks.
+- `docs/notes/rome-endgame-turn.sh`: the turn helper used in the Rome endgame,
+  kept for reference. Its pieces are now `civ skip`, `civ dump-projects` and
+  the plan's `user_units` list.

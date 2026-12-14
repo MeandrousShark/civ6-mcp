@@ -105,7 +105,7 @@ Hills cost 2 movement, forests/jungles cost 2, and they stack (forest-hills = 3+
 `get_pathing_estimate(unit_id, target_x, target_y)` estimates how many turns a unit needs to reach a destination, using the game's actual pathfinding. Use it before committing units to long marches.
 
 ### Builder Management
-Idle builders are wasted production. `get_builder_tasks` shows all tiles needing improvements across your empire, prioritized (URGENT > HIGH > NORMAL), with the nearest idle builder for each task. Call it once per turn during the builder phase, then dispatch builders top-down by priority.
+Idle builders are wasted production. `get_builder_tasks` shows all tiles needing improvements across your empire, prioritized (URGENT > HIGH > NORMAL), with the nearest idle builder for each task. Antiquity sites and shipwrecks are listed apart as Archaeologist targets, not builder work. Call it once per turn during the builder phase, then dispatch builders top-down by priority.
 
 Don't skip builders that are 3-4 tiles from a task — a few turns of walking is better than sitting idle forever. For long-distance dispatches, use `get_pathing_estimate` to verify the route. Map tiles now show movement cost (`[mv:2]`, `[mv:3]`) and road presence — route builders along roads when possible.
 
@@ -202,6 +202,7 @@ Mods can change these (e.g. a modded unique unit); `get_units` shows live stats.
 | `activate` | Use Great Person | Must be on completed matching district |
 | `spread_religion` | Spread religion | Missionaries/Apostles |
 | `project_production` | Royal Society dump | Alias `sacrifice_charges`. Builder on a district of a city building a project; spends all its charges, once per city per turn; reports progress and charges before/after |
+| `form_corps` / `form_army` | Merge a same-type unit into this one | `target_unit_id`, or `target_x`/`target_y` of the adjacent partner; a refusal gives the game's reasons and the legal partners |
 
 Common improvements: `IMPROVEMENT_FARM`, `IMPROVEMENT_MINE`, `IMPROVEMENT_QUARRY`, `IMPROVEMENT_PLANTATION`, `IMPROVEMENT_PASTURE`, `IMPROVEMENT_CAMP`, `IMPROVEMENT_FISHING_BOATS`, `IMPROVEMENT_LUMBER_MILL`
 
@@ -212,6 +213,8 @@ Builders repair tile improvements. Pillaged **district buildings** (Workshop, Ar
 `get_cities` shows unimproved resource tiles and pillaged improvements/districts per city — use this to prioritize builder work without needing to scan `get_map_area` manually.
 
 `get_cities` also shows amenities have/need, project progress (`364/402`), and power have/need with sources (plus coal/oil/uranium stock when a city is unpowered). `get_city_production` marks the project being built with its progress.
+
+Every tool that takes `city_id` also takes one of our city names (case-insensitive, exact match first, then a unique prefix); an unknown or ambiguous name returns an error listing our cities and ids.
 
 Citizens: `get_citizen_audit(city_id=None)` shows per-city focus, food surplus and the worst worked vs best free tiles (flags SWAP). `lock_tile(city_id, x, y, lock=True)` locks a citizen on a tile (`lock=False` unlocks). `set_city_focus(city_id, "food,production")` takes a comma list.
 
@@ -230,7 +233,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 - **Research/Civic**: completed — choose next
 - **Governor**: point available — `get_governors` → `appoint_governor` / `assign_governor(governor_type, city_id)` / `promote_governor(governor_type, promotion_type)`
 - **Promotion**: unit has XP — `get_unit_promotions` → `promote_unit`
-- **Policy Slot**: empty — `get_policies` → `set_policies`
+- **Policy Slot**: empty: `get_policies` → `set_policies` (`get_policies` says if changes are free this turn, marks obsolete cards and `[GOV only: X]` cards, and lists unlocked cards that can't be slotted now; `set_policies` refuses obsolete cards)
 - **Pantheon/Religion**: faith threshold reached — `get_pantheon_beliefs` → `choose_pantheon`; for founding: `get_religion_beliefs` → `found_religion`
 - **Envoys**: tokens available — `get_city_states` → `send_envoy`
 - **Dedication**: new era — `get_dedications` → `choose_dedication`
@@ -256,7 +259,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 **Espionage:** `get_spies` (header shows spies vs capacity, `N/M`) → `spy_action(spy_id, action, ...)`. Actions: `travel` to a city first, then run operations (steal tech, neutralize governors, etc.). Offensive missions only work after the spy arrives.
 
-**City-states:** `get_city_states` → `send_envoy`. Suzerainty = +1 favor/turn. Types: Scientific/Industrial/Trade/Cultural/Religious/Militaristic. Envoy bonuses and allocation rules are in `rules/deity-playbook.md`.
+**City-states:** `get_city_states` → `send_envoy`. `levy_military(player_id)` levies a city-state you're suzerain of (costs gold; reports the units granted, or why not). Suzerainty = +1 favor/turn. Types: Scientific/Industrial/Trade/Cultural/Religious/Militaristic. Envoy bonuses and allocation rules are in `rules/deity-playbook.md`.
 
 **Diplomatic Favor:** earned from government tier (+0/1/2/3/4), alliances (+1/t each), suzerainties (+1/t). Spend in World Congress for Diplomatic Victory Points.
 

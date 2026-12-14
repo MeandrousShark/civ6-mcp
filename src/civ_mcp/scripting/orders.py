@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from civ_mcp.lua.models import UNWORKABLE_PRIORITIES
 from civ_mcp.scripting import helpers
 
 PRIORITY_ORDER = {"urgent": 0, "high": 1, "normal": 2}
@@ -39,6 +40,20 @@ def _default_strategy() -> dict:
     }
 
 
+def _int_list(v: Any) -> list[int]:
+    out: list[int] = []
+    for x in v if isinstance(v, list) else []:
+        try:
+            out.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+class PlanError(Exception):
+    """The plan file exists but can't be read or parsed."""
+
+
 @dataclass
 class Plan:
     game_id: str
@@ -48,6 +63,9 @@ class Plan:
     civic_queue: list[str] = field(default_factory=list)
     builders: str = "auto"
     unit_orders: dict[str, dict] = field(default_factory=dict)
+    # Units the user drives by hand; orders, `civ skip` and helpers leave them alone.
+    user_units: list[int] = field(default_factory=list)
+    builders_to_projects: bool = False
     notes: str = ""
     _path: Path | None = field(default=None, repr=False, compare=False)
 
@@ -64,14 +82,24 @@ class Plan:
         return cls(game_id=game_id, _path=Path(path) if path else None)
 
     @classmethod
-    def load(cls, game_id: str, path: Path | None = None) -> Plan:
-        """Read the plan file; an empty plan (not written) if it doesn't exist."""
+    def load(cls, game_id: str, path: Path | None = None, strict: bool = False) -> Plan:
+        """Read the plan file; an empty plan (not written) if it doesn't exist.
+
+        With ``strict`` an unreadable or malformed file raises PlanError
+        instead of loading as empty (user_units must never fail open).
+        """
         plan = cls.empty(game_id, path)
         try:
             data = json.loads(plan.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            return plan
+        except (OSError, ValueError) as e:
+            if strict:
+                raise PlanError(f"plan file {plan.path} unreadable: {e}") from e
             return plan
         if not isinstance(data, dict):
+            if strict:
+                raise PlanError(f"plan file {plan.path} is not a JSON object")
             return plan
         strat = _default_strategy()
         strat.update(data.get("strategy") or {})
@@ -84,6 +112,8 @@ class Plan:
         plan.civic_queue = list(data.get("civic_queue") or [])
         plan.builders = data.get("builders") or "auto"
         plan.unit_orders = {str(k): dict(v) for k, v in (data.get("unit_orders") or {}).items()}
+        plan.user_units = _int_list(data.get("user_units"))
+        plan.builders_to_projects = bool(data.get("builders_to_projects"))
         plan.notes = data.get("notes") or ""
         return plan
 
@@ -96,6 +126,8 @@ class Plan:
             "civic_queue": self.civic_queue,
             "builders": self.builders,
             "unit_orders": self.unit_orders,
+            "user_units": self.user_units,
+            "builders_to_projects": self.builders_to_projects,
             "notes": self.notes,
         }
 
@@ -180,6 +212,10 @@ def render_plan(plan: Plan, strategy_only: bool = False) -> str:
         if plan.civic_queue:
             L.append("Civic queue: " + ", ".join(plan.civic_queue))
         L.append(f"Builders: {plan.builders}")
+        if plan.builders_to_projects:
+            L.append("Builders to projects: on (civ orders marches and dumps them)")
+        if plan.user_units:
+            L.append("User units (left alone): " + ", ".join(str(u) for u in plan.user_units))
         for uid, o in sorted(plan.unit_orders.items()):
             tgt = f" -> ({o.get('x')},{o.get('y')})" if o.get("type") == "march" else ""
             then = f" then {o['then']}" if o.get("then") else ""
@@ -210,6 +246,23 @@ def _cheb(ax: int, ay: int, bx: int, by: int, map_info: Any = None) -> int:
     return helpers.cheb(ax, ay, bx, by, map_info)
 
 
+def prune_user_units(plan: Plan, unit_ids: Any) -> list[str]:
+    """Drop user units that no longer exist.
+
+    ``unit_ids`` is the unit list that was read successfully (an empty list
+    drops every id); pass None when it couldn't be read and nothing is pruned.
+    """
+    if unit_ids is None:
+        return []
+    alive = {int(u) for u in unit_ids if u is not None}
+    lines = []
+    for uid in list(plan.user_units):
+        if uid not in alive:
+            plan.user_units.remove(uid)
+            lines.append(f"DROP user unit {uid}: no longer exists")
+    return lines
+
+
 def apply_standing_orders(
     civ: Any, plan: Plan, report: Any = None, dry_run: bool = False
 ) -> list[str]:
@@ -229,17 +282,25 @@ def apply_standing_orders(
     if plan.builders == "auto":
         bt = civ.builder_tasks()
         tasks = sorted(
-            # Flooded or submerged tiles can't be built on or repaired
+            # Flooded/submerged tiles and archaeology sites aren't builder work
             [
                 t
                 for t in _get(bt, "tasks") or []
-                if _get(t, "priority") not in ("flooded", "submerged")
+                if _get(t, "priority") not in UNWORKABLE_PRIORITIES
             ],
             key=lambda t: PRIORITY_ORDER.get(str(_get(t, "priority")).lower(), 3),
         )
         builders = list(_get(bt, "builders") or [])
 
     units = {_get(u, "unit_id"): u for u in _get(report, "units") or []}
+    user = set(plan.user_units)
+    # Prune only after a unit read that confirmed it completed
+    dropped = prune_user_units(
+        plan, helpers.confirmed_unit_ids(civ) if plan.user_units else None
+    )
+    if dropped:
+        lines += dropped
+        dirty = True
     marches = {
         uid: o for uid, o in plan.unit_orders.items() if o.get("type") == "march"
     }
@@ -309,6 +370,16 @@ def apply_standing_orders(
             else:
                 lines.append(f"IDLE {cat}: queue exhausted")
 
+    # 3a. Builders with charges onto project districts (Royal Society dump)
+    on_projects: set[int] = set()
+    if plan.builders_to_projects:
+        from civ_mcp.scripting import projects
+
+        with civ.chain("builders-to-projects"):
+            keep_off = user | {int(k) for k in plan.unit_orders}
+            plines, on_projects = projects.dump_projects(civ, dry_run=dry_run, exclude=keep_off)
+            lines += plines
+
     # 3. Builders
     used: set[Any] = set()
     avail: dict[Any, Any] = {}
@@ -316,7 +387,11 @@ def apply_standing_orders(
         uid = _get(b, "unit_id")
         if (_get(b, "moves") or 0) <= 0 or (_get(b, "charges") or 0) <= 0:
             continue
-        if str(uid) in plan.unit_orders:
+        if uid in user:
+            lines.append(f"SKIP builder {uid}: user-controlled")
+        elif uid in on_projects:
+            continue
+        elif str(uid) in plan.unit_orders:
             lines.append(f"SKIP builder {uid}: has a unit order")
         elif (_get(b, "x"), _get(b, "y")) in hot:
             lines.append(f"SKIP builder {uid}: standing in a hot zone")
@@ -361,6 +436,9 @@ def apply_standing_orders(
             del plan.unit_orders[uid_s]
             dirty = True
             lines.append(f"DROP order for unit {uid}: unit no longer exists")
+            continue
+        if uid in user:
+            lines.append(f"SKIP unit {uid}: user-controlled, order kept")
             continue
         kind = o.get("type")
         with civ.chain(f"order:{uid}"):

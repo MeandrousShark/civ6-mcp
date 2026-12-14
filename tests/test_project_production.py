@@ -18,6 +18,7 @@ UnitCommandTypes = {PROJECT_PRODUCTION = 9001}
 GameInfo = {
     Projects = {[777] = {ProjectType = "PROJECT_LAUNCH_MARS_BASE", Index = 2}},
     UnitCommands = {},
+    Buildings = {BUILDING_GOV_SCIENCE = {Index = 42}},  -- the Royal Society
 }
 STATE = {charges = 3, moves = 2, district = 5, hash = 777, can = true, prog = 500, cost = 1500}
 QUEUE_HASH = nil  -- set to change what the city builds after the request
@@ -26,6 +27,7 @@ local district = {GetX = function() return 10 end, GetY = function() return 4 en
 local city = {
     GetID = function() return 65540 end,
     GetName = function() return "Arretium" end,
+    GetBuildings = function() return {HasBuilding = function(_, i) return i == 42 end} end,
     GetDistricts = function() return {Members = function() return ipairs({district}) end} end,
     GetBuildQueue = function()
         return {

@@ -171,6 +171,26 @@ _LUA_COMPAT = (
 
 UNSUPPORTED_PREFIX = "ERR:UNSUPPORTED|"
 
+# Builder project dumps come from the Royal Society (BUILDING_GOV_SCIENCE, player
+# modifier GOV_PROJECT_ABILITY = MODIFIER_PLAYER_ADJUST_UNIT_PROJECT_PERCENT in
+# DLC/Expansion2/Data/Expansion1_Buildings.xml:191,317). civmcpRoyalSociety(me)
+# returns true/false, or nil when the building or city API can't be read.
+# HasBuilding as in Civ6Common.lua:638.
+_LUA_ROYAL_SOCIETY = """
+local function civmcpRoyalSociety(pid)
+    local row = GameInfo.Buildings and GameInfo.Buildings["BUILDING_GOV_SCIENCE"]
+    if row == nil then return nil end
+    local ok, has = pcall(function()
+        for _, c in Players[pid]:GetCities():Members() do
+            if c:GetBuildings():HasBuilding(row.Index) then return true end
+        end
+        return false
+    end)
+    if not ok then return nil end
+    return has
+end
+"""
+
 # Whole systems that do not exist in every ruleset, keyed by short name:
 # (Lua expression that is truthy when the system exists, message for the agent).
 # Each probe tests the symbols the gated builders go on to use, in the InGame

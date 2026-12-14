@@ -33,11 +33,56 @@ from civ_mcp.lua.models import (
 )
 
 
+# Needs pCulture. civmcpObsoleteBy(pe): "" when the card is current, else the
+# newer unlocked card(s) (or "?"). Engine check is IsPolicyObsolete(hash) as in
+# GovernmentScreen_Expansion2.lua; GameInfo.ObsoletePolicies (ToolTipHelper.lua)
+# names the replacement and is the fallback. civmcpExclusive[type] lists the
+# governments from GameInfo.Policy_GovernmentExclusives_XP2 (ToolTipHelper.lua).
+_LUA_POLICY_FLAGS = """
+local civmcpObsBy = {}
+pcall(function()
+    for row in GameInfo.ObsoletePolicies() do
+        local newer = row.ObsoletePolicy and GameInfo.Policies[row.ObsoletePolicy]
+        if newer and pCulture:IsPolicyUnlocked(newer.Index) then
+            local prev = civmcpObsBy[row.PolicyType]
+            civmcpObsBy[row.PolicyType] = (prev and (prev .. ",") or "") .. newer.PolicyType
+        end
+    end
+end)
+local function civmcpObsoleteBy(pe)
+    local ok, v = pcall(function() return pCulture:IsPolicyObsolete(pe.Hash) end)
+    if ok and v ~= nil then
+        if v then return civmcpObsBy[pe.PolicyType] or "?" end
+        return ""
+    end
+    return civmcpObsBy[pe.PolicyType] or ""
+end
+local civmcpExclusive = {}
+pcall(function()
+    if GameInfo.Policy_GovernmentExclusives_XP2 ~= nil then
+        for row in GameInfo.Policy_GovernmentExclusives_XP2() do
+            local prev = civmcpExclusive[row.PolicyType]
+            civmcpExclusive[row.PolicyType] = (prev and (prev .. ",") or "") .. row.GovernmentType
+        end
+    end
+end)
+"""
+
+
 def build_policies_query() -> str:
-    """Read current government, policy slots, and available policies (InGame context)."""
+    """Read current government, policy slots, and available policies (InGame context).
+
+    Also POLCHANGE|civic_done|gov_changed|change_made|unlock_cost|slots_open
+    (GovernmentScreen.lua: CivicCompletedThisTurn, GovernmentChangeMade,
+    PolicyChangeMade, GetCostToUnlockPolicies, GetNumPolicySlotsOpen; "?" when
+    unreadable), and obsolete/exclusive fields on SLOT and AVAIL lines.
+    AVAIL covers every unlocked card; its last field is 1 when CanSlotPolicy
+    allows some slot now, else 0 (e.g. another government's exclusive card).
+    """
     return """
 local me = Game.GetLocalPlayer()
 local pCulture = Players[me]:GetCulture()
+""" + _LUA_POLICY_FLAGS + """
 local govIdx = pCulture:GetCurrentGovernment()
 local govName = "None"
 local govType = "NONE"
@@ -50,20 +95,34 @@ if govIdx and govIdx >= 0 then
 end
 local numSlots = pCulture:GetNumPolicySlots()
 print("GOV|" .. govType .. "|" .. govName:gsub("|","/") .. "|" .. numSlots)
+local function flag(f)
+    local ok, v = pcall(f)
+    if not ok or v == nil then return "?" end
+    if type(v) == "boolean" then return v and "1" or "0" end
+    return tostring(v)
+end
+print("POLCHANGE|" .. flag(function() return pCulture:CivicCompletedThisTurn() end)
+    .. "|" .. flag(function() return pCulture:GovernmentChangeMade() end)
+    .. "|" .. flag(function() return pCulture:PolicyChangeMade() end)
+    .. "|" .. flag(function() return pCulture:GetCostToUnlockPolicies() end)
+    .. "|" .. flag(function() return pCulture:GetNumPolicySlotsOpen() end))
 local slotNames = {[0]="SLOT_ECONOMIC", [1]="SLOT_MILITARY", [2]="SLOT_DIPLOMATIC", [3]="SLOT_WILDCARD", [4]="SLOT_WILDCARD"}
 for s = 0, numSlots - 1 do
     local slotType = slotNames[pCulture:GetSlotType(s)] or ("SLOT_" .. pCulture:GetSlotType(s))
     local policyIdx = pCulture:GetSlotPolicy(s)
     local policyType = "NONE"
     local policyName = "Empty"
+    local obs = ""
     if policyIdx >= 0 then
         local pe = GameInfo.Policies[policyIdx]
         if pe then
             policyType = pe.PolicyType
             policyName = Locale.Lookup(pe.Name)
+            obs = civmcpObsoleteBy(pe)
         end
     end
-    print("SLOT|" .. s .. "|" .. slotType .. "|" .. policyType .. "|" .. policyName:gsub("|","/"))
+    print("SLOT|" .. s .. "|" .. slotType .. "|" .. policyType .. "|" .. policyName:gsub("|","/") .. "|" .. obs
+        .. "|" .. (civmcpExclusive[policyType] or ""))
 end
 for policy in GameInfo.Policies() do
     if pCulture:IsPolicyUnlocked(policy.Index) then
@@ -74,13 +133,13 @@ for policy in GameInfo.Policies() do
                 break
             end
         end
-        if canSlot then
-            local slotType = "SLOT_WILDCARD"
-            if policy.GovernmentSlotType then slotType = policy.GovernmentSlotType end
-            local name = Locale.Lookup(policy.Name)
-            local desc = Locale.Lookup(policy.Description):gsub("|", "/"):gsub("\\n", " ")
-            print("AVAIL|" .. policy.PolicyType .. "|" .. name:gsub("|","/") .. "|" .. desc .. "|" .. slotType)
-        end
+        local slotType = "SLOT_WILDCARD"
+        if policy.GovernmentSlotType then slotType = policy.GovernmentSlotType end
+        local name = Locale.Lookup(policy.Name)
+        local desc = Locale.Lookup(policy.Description):gsub("|", "/"):gsub("\\n", " ")
+        print("AVAIL|" .. policy.PolicyType .. "|" .. name:gsub("|","/") .. "|" .. desc .. "|" .. slotType
+            .. "|" .. civmcpObsoleteBy(policy) .. "|" .. (civmcpExclusive[policy.PolicyType] or "")
+            .. "|" .. (canSlot and "1" or "0"))
     end
 end
 print("{SENTINEL}")
@@ -114,6 +173,15 @@ def build_set_policies(assignments: dict[int, str]) -> str:
         pre_checks.append(
             f'local pe_{slot_idx} = GameInfo.Policies["{policy_type}"]; '
             f"if pe_{slot_idx} == nil then {_bail(f'ERR:POLICY_NOT_FOUND|{policy_type}')} end; "
+            # The game strips obsolete cards at turn processing, so refuse them here.
+            f"local obs_{slot_idx} = civmcpObsoleteBy(pe_{slot_idx}); "
+            f'if obs_{slot_idx} ~= "" then '
+            + _bail_lua(
+                f'"ERR:POLICY_OBSOLETE|{policy_type} is obsolete (replaced by " .. obs_{slot_idx}'
+                ' .. "); the game removes obsolete cards at turn processing. '
+                'Slot the newer card instead."'
+            )
+            + " end; "
             # CanSlotPolicy pre-check (reliable before UNLOCK_POLICIES).
             # CanSlotPolicy returns false when the policy is already in that exact slot,
             # so we also check alreadyThere to avoid false positives on replace-in-place.
@@ -146,6 +214,7 @@ local numSlots = pCulture:GetNumPolicySlots()
 if numSlots <= 0 then {_bail("ERR:NO_GOVERNMENT|No government selected")} end
 local slotNames = {{[0]="Economic", [1]="Military", [2]="Diplomatic", [3]="Wildcard", [4]="Wildcard"}}
 local slotTypeMap = {{SLOT_ECONOMIC=0, SLOT_MILITARY=1, SLOT_DIPLOMATIC=2, SLOT_WILDCARD=3, SLOT_GREAT_PERSON=4}}
+{_LUA_POLICY_FLAGS}
 {pre_lua}
 UI.RequestPlayerOperation(me, PlayerOperations.UNLOCK_POLICIES, {{}})
 local clearList = {{}}
@@ -533,6 +602,114 @@ print("{SENTINEL}")
 """
 
 
+def build_levy_military(city_state_player_id: int) -> str:
+    """InGame: levy the military of a city-state we are suzerain of.
+
+    As in CityStates.lua: Influence:CanLevyMilitary(cs), GetLevyMilitaryCost(cs),
+    the city-state's GetLevyTurnLimit()/GetLevyTurnCounter(), then
+    UI.RequestPlayerOperation(me, LEVY_MILITARY, {PARAM_PLAYER_ONE = cs}).
+    Prints OK:SENT|name|cost|turns|cs_military_units|our_unit_ids_before|gold
+    (ids comma-separated) so the readback can diff for the new units.
+    """
+    cs = lua_int(city_state_player_id, "player_id")
+    return f"""
+local me = Game.GetLocalPlayer()
+local cs = {cs}
+local pCS = Players[cs]
+if pCS == nil or not pCS:IsAlive() then {_bail(f"ERR:NOT_FOUND|No living player {cs}")} end
+local csInf = pCS:GetInfluence()
+local okCS, isCS = pcall(function() return csInf:CanReceiveInfluence() end)
+if not (okCS and isCS) then {_bail(f"ERR:NOT_CITY_STATE|Player {cs} is not a city-state")} end
+local inf = Players[me]:GetInfluence()
+local name = Locale.Lookup(PlayerConfigurations[cs]:GetCivilizationShortDescription()):gsub("|", "/")
+local cost = inf:GetLevyMilitaryCost(cs) or 0
+local turns = csInf:GetLevyTurnLimit() or 0
+local gold = Players[me]:GetTreasury():GetGoldBalance()
+local mil = 0
+for _, u in pCS:GetUnits():Members() do
+    local e = GameInfo.Units[u:GetType()]
+    if e and ((e.Combat or 0) > 0 or (e.RangedCombat or 0) > 0) then mil = mil + 1 end
+end
+if not inf:CanLevyMilitary(cs) then
+    local why = {{}}
+    local suz = -1
+    pcall(function() suz = csInf:GetSuzerain() end)
+    if suz ~= me then why[#why + 1] = "we are not its suzerain" end
+    local okA, active = pcall(function() return csInf:GetLevyTurnCounter() >= 0 end)
+    if okA and active then why[#why + 1] = "a levy is already active" end
+    if gold < cost then why[#why + 1] = "need " .. cost .. " gold, have " .. math.floor(gold) end
+    local okW, war = pcall(function() return Players[me]:GetDiplomacy():IsAtWarWith(cs) end)
+    if okW and war then why[#why + 1] = "we are at war with it" end
+    if #why == 0 then why[1] = "the game refused it" end
+    {_bail_lua('"ERR:CANNOT_LEVY|" .. name .. ": " .. table.concat(why, "; ") .. ". Cost " .. cost .. " gold, lasts " .. turns .. " turns"')}
+end
+local ids = {{}}
+for _, u in Players[me]:GetUnits():Members() do ids[#ids + 1] = tostring(u:GetID()) end
+local before = table.concat(ids, ",")
+local params = {{}}
+params[PlayerOperations.PARAM_PLAYER_ONE] = cs
+UI.RequestPlayerOperation(me, PlayerOperations.LEVY_MILITARY, params)
+print("OK:SENT|" .. name .. "|" .. cost .. "|" .. turns .. "|" .. mil .. "|" .. before .. "|" .. math.floor(gold))
+print("{SENTINEL}")
+"""
+
+
+def build_levy_cost_query(city_state_player_id: int) -> str:
+    """InGame: LEVYCOST|cost, the same GetLevyMilitaryCost(cs) the levy uses (CityStates.lua)."""
+    cs = lua_int(city_state_player_id, "player_id")
+    return f"""
+local me = Game.GetLocalPlayer()
+print("LEVYCOST|" .. Players[me]:GetInfluence():GetLevyMilitaryCost({cs}))
+print("{SENTINEL}")
+"""
+
+
+def parse_levy_cost(lines: list[str]) -> int | None:
+    for line in lines:
+        p = line.split("|")
+        if p[0] == "LEVYCOST" and len(p) >= 2:
+            try:
+                return int(float(p[1]))
+            except ValueError:
+                return None
+    return None
+
+
+def build_levy_readback(city_state_player_id: int) -> str:
+    """InGame: LEVY|gold then UNIT|id|name|x|y for each of our units on the map.
+
+    The caller diffs the ids against the ones listed before the levy.
+    """
+    lua_int(city_state_player_id, "player_id")
+    return f"""
+local me = Game.GetLocalPlayer()
+print("LEVY|" .. math.floor(Players[me]:GetTreasury():GetGoldBalance()))
+for _, u in Players[me]:GetUnits():Members() do
+    if u:GetX() >= 0 then
+        local n = Locale.Lookup(u:GetName()):gsub("|", "/")
+        print("UNIT|" .. u:GetID() .. "|" .. n .. "|" .. u:GetX() .. "|" .. u:GetY())
+    end
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_levy_readback(lines: list[str]) -> dict:
+    """{"gold": int | None, "units": [(unit_id, name, x, y)]}."""
+    gold: int | None = None
+    units: list[tuple[int, str, int, int]] = []
+    for line in lines:
+        p = line.split("|")
+        try:
+            if p[0] == "LEVY" and len(p) >= 2:
+                gold = int(p[1])
+            elif p[0] == "UNIT" and len(p) >= 5:
+                units.append((int(p[1]), p[2], int(p[3]), int(p[4])))
+        except ValueError:
+            continue
+    return {"gold": gold, "units": units}
+
+
 def build_unit_upgrade_query(unit_index: int) -> str:
     """Check if a unit can upgrade and get cost/target info (InGame context)."""
     return f"""
@@ -728,6 +905,7 @@ def parse_policies_response(lines: list[str]) -> GovernmentStatus:
     gov_type = "NONE"
     slots: list[PolicySlot] = []
     available: list[PolicyInfo] = []
+    change: dict | None = None
 
     for line in lines:
         if line.startswith("GOV|"):
@@ -746,8 +924,14 @@ def parse_policies_response(lines: list[str]) -> GovernmentStatus:
                         slot_type=parts[2],
                         current_policy=policy_type,
                         current_policy_name=policy_name,
+                        obsolete_by=parts[5] if len(parts) >= 6 else "",
+                        exclusive_to=(
+                            [g for g in parts[6].split(",") if g] if len(parts) >= 7 else []
+                        ),
                     )
                 )
+        elif line.startswith("POLCHANGE|"):
+            change = _parse_policy_change(line.split("|")[1:])
         elif line.startswith("AVAIL|"):
             parts = line.split("|")
             if len(parts) >= 5:
@@ -757,6 +941,11 @@ def parse_policies_response(lines: list[str]) -> GovernmentStatus:
                         name=parts[2],
                         description=parts[3],
                         slot_type=parts[4],
+                        obsolete_by=parts[5] if len(parts) >= 6 else "",
+                        exclusive_to=(
+                            [g for g in parts[6].split(",") if g] if len(parts) >= 7 else []
+                        ),
+                        slottable=parts[7] != "0" if len(parts) >= 8 else True,
                     )
                 )
 
@@ -765,7 +954,47 @@ def parse_policies_response(lines: list[str]) -> GovernmentStatus:
         government_type=gov_type,
         slots=slots,
         available_policies=available,
+        change=change,
     )
+
+
+def _parse_policy_change(p: list[str]) -> dict:
+    """civic_done, gov_changed, change_made (bool or None), cost, slots_open (int or None)."""
+
+    def b(v: str) -> bool | None:
+        return {"1": True, "0": False, "true": True, "false": False}.get(v.strip().lower())
+
+    def n(v: str) -> int | None:
+        try:
+            return int(float(v))
+        except ValueError:
+            return None
+
+    p = (p + ["?"] * 5)[:5]
+    return {
+        "civic_done": b(p[0]),
+        "gov_changed": b(p[1]),
+        "change_made": b(p[2]),
+        "cost": n(p[3]),
+        "slots_open": n(p[4]),
+    }
+
+
+def policy_change_free(change: dict | None) -> bool | None:
+    """True when re-slotting cards costs nothing this turn, None if unknown.
+
+    Same order as GovernmentScreen.lua:1383-1393: a change already made means
+    not free, otherwise an unlock cost of 0 means free. The civic and
+    government flags never override a positive cost.
+    """
+    if not change:
+        return None
+    if change.get("change_made"):
+        return False
+    cost = change.get("cost")
+    if cost is None or change.get("change_made") is None:
+        return None
+    return cost == 0
 
 
 def parse_governors_response(lines: list[str]) -> GovernorStatus:

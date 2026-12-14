@@ -314,6 +314,7 @@ def _append_unworkable(lines: list[str], tasks: list[lq.BuilderTask]) -> None:
     sections = (
         ("flooded", "FLOODED (needs Flood Barrier, can't repair):"),
         ("submerged", "SUBMERGED (lost to the sea, can't be improved):"),
+        ("archaeology", "ARCHAEOLOGIST TARGETS (antiquity sites/shipwrecks, not builder work):"),
     )
     for pri, header in sections:
         group = [t for t in tasks if t.priority == pri]
@@ -324,6 +325,8 @@ def _append_unworkable(lines: list[str], tasks: list[lq.BuilderTask]) -> None:
         for t in group:
             if t.resource_class == "pillaged":
                 what = f"{t.resource} (pillaged)"
+            elif t.resource_class == "artifact":
+                what = t.resource
             else:
                 what = t.improvement.replace("IMPROVEMENT_", "")
             lines.append(f"  ({t.x},{t.y}) {what} [{t.city_name}]")
@@ -1180,8 +1183,51 @@ def narrate_test_trade(result: lq.TestTradeResult) -> str:
     return "\n".join(lines)
 
 
+def _obsolete_tag(by: str) -> str:
+    if not by:
+        return ""
+    if by == "?":
+        return " [OBSOLETE: a newer card replaced it; the game strips it at turn end]"
+    return f" [OBSOLETE: replaced by {by}; the game strips it at turn end]"
+
+
+def _exclusive_tag(exclusive_to: list[str], gov_type: str) -> str:
+    if not exclusive_to:
+        return ""
+    ours = "" if gov_type in exclusive_to else ", not our government"
+    return f" [GOV only: {'/'.join(exclusive_to)}{ours}]"
+
+
+def _policy_change_line(gov: lq.GovernmentStatus) -> str | None:
+    ch = gov.change
+    free = lq.policy_change_free(ch)
+    if free is None or ch is None:
+        return None
+    if free:
+        why = (
+            "civic completed" if ch.get("civic_done")
+            else "government changed" if ch.get("gov_changed")
+            else "no unlock cost"
+        )
+        return f"Card changes: FREE this turn ({why})"
+    cost = ch.get("cost")
+    line = (
+        "Card changes: not free this turn (a change was already made)"
+        if ch.get("change_made")
+        else "Card changes: not free this turn"
+    )
+    if cost is not None and cost > 0:
+        line += f"; set_policies unlocks the cards first, which costs {cost} gold"
+    if ch.get("slots_open"):
+        line += f". {ch['slots_open']} empty slot(s)"
+    return line
+
+
 def narrate_policies(gov: lq.GovernmentStatus) -> str:
     lines = [f"Government: {gov.government_name} ({gov.government_type})"]
+    change = _policy_change_line(gov)
+    if change:
+        lines.append(change)
 
     if gov.slots:
         lines.append(f"\n{len(gov.slots)} policy slots:")
@@ -1190,13 +1236,17 @@ def narrate_policies(gov: lq.GovernmentStatus) -> str:
             if s.current_policy:
                 lines.append(
                     f"  Slot {s.slot_index} ({slot_label}): {s.current_policy_name} ({s.current_policy})"
+                    + _obsolete_tag(s.obsolete_by)
+                    + _exclusive_tag(s.exclusive_to, gov.government_type)
                 )
             else:
                 lines.append(f"  Slot {s.slot_index} ({slot_label}): EMPTY")
 
-    if gov.available_policies:
+    slottable = [p for p in gov.available_policies if p.slottable]
+    locked = [p for p in gov.available_policies if not p.slottable]
+    if slottable:
         by_type: dict[str, list[lq.PolicyInfo]] = {}
-        for p in gov.available_policies:
+        for p in slottable:
             by_type.setdefault(p.slot_type, []).append(p)
         lines.append("\nAvailable policies:")
         for slot_type in [
@@ -1210,7 +1260,17 @@ def narrate_policies(gov: lq.GovernmentStatus) -> str:
                 label = slot_type.replace("SLOT_", "").title()
                 lines.append(f"  {label}:")
                 for p in policies:
-                    lines.append(f"    {p.name} ({p.policy_type}): {p.description}")
+                    tags = _obsolete_tag(p.obsolete_by) + _exclusive_tag(
+                        p.exclusive_to, gov.government_type
+                    )
+                    lines.append(f"    {p.name} ({p.policy_type}){tags}: {p.description}")
+    if locked:
+        lines.append("\nUnlocked but not slottable now:")
+        for p in locked:
+            tags = _obsolete_tag(p.obsolete_by) + _exclusive_tag(
+                p.exclusive_to, gov.government_type
+            )
+            lines.append(f"  {p.name} ({p.policy_type}){tags or ' [not slottable now]'}")
 
     lines.append(
         "\nUse set_policies with slot assignments, e.g. '0=POLICY_AGOGE,1=POLICY_URBAN_PLANNING'"
@@ -1551,7 +1611,12 @@ def narrate_great_people(gp: list[lq.GreatPersonInfo]) -> str:
     for g in gp:
         progress = f"{g.player_points}/{g.cost}"
         recruit_tag = " [CAN RECRUIT]" if g.can_recruit else ""
-        entry = f"  {g.class_name}: {g.individual_name} ({g.era_name}) — {g.claimant} — your points: {progress}{recruit_tag}"
+        # The id goes on the person's own header line (it used to trail the
+        # block and read as the next person's id).
+        entry = (
+            f"  {g.class_name}: {g.individual_name} (individual_id: {g.individual_id}), "
+            f"{g.era_name} - {g.claimant} - your points: {progress}{recruit_tag}"
+        )
         if g.ability:
             entry += f"\n    Ability: {g.ability}"
         # Show patronize costs (skip INT_MAX values which mean unavailable)
@@ -1562,7 +1627,6 @@ def narrate_great_people(gp: list[lq.GreatPersonInfo]) -> str:
             costs.append(f"{g.faith_cost}f")
         if costs:
             entry += f"\n    Patronize: {' / '.join(costs)}"
-        entry += f"\n    (individual_id: {g.individual_id})"
         lines.append(entry)
     return "\n".join(lines)
 

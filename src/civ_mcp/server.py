@@ -661,6 +661,13 @@ async def _logged(
     return result
 
 
+async def _with_city(
+    gs: GameState, ref: int | str, fn: Callable[[int], Awaitable[str]]
+) -> str:
+    """Resolve a city id or name (GameState.resolve_city_id), then run fn(city_id)."""
+    return await fn(await gs.resolve_city_id(ref))
+
+
 # ---------------------------------------------------------------------------
 # Query tools (read-only)
 # ---------------------------------------------------------------------------
@@ -856,11 +863,11 @@ async def get_cities(ctx: Context) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_city_production(ctx: Context, city_id: int) -> str:
+async def get_city_production(ctx: Context, city_id: int | str) -> str:
     """List what a city can produce right now.
 
     Args:
-        city_id: City ID (from get_cities output)
+        city_id: City ID (from get_cities output) or city name
 
     Returns available units, buildings, and districts with production costs.
     Call this when a city finishes building or to decide what to produce next.
@@ -868,7 +875,7 @@ async def get_city_production(ctx: Context, city_id: int) -> str:
     gs = _get_game(ctx)
 
     async def _run():
-        options = await gs.list_city_production(city_id)
+        options = await gs.list_city_production(await gs.resolve_city_id(city_id))
         return nr.narrate_city_production(options)
 
     return await _logged(ctx, "get_city_production", {"city_id": city_id}, _run)
@@ -1098,6 +1105,10 @@ async def get_policies(ctx: Context) -> str:
     Shows current government type, each policy slot with its type and current
     policy (if any), and all unlocked policies grouped by compatible slot type.
     Wildcard slots accept any policy type.
+
+    Also says whether changing cards is free this turn (civic just completed
+    or government just changed), marks cards made obsolete by a newer unlocked
+    card (the game strips those at turn end) and government-exclusive cards.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -1180,12 +1191,12 @@ async def appoint_governor(ctx: Context, governor_type: str) -> str:
 
 
 @mcp.tool()
-async def assign_governor(ctx: Context, governor_type: str, city_id: int) -> str:
+async def assign_governor(ctx: Context, governor_type: str, city_id: int | str) -> str:
     """Assign an appointed governor to a city.
 
     Args:
         governor_type: The governor type (from get_governors output)
-        city_id: The city ID (from get_cities output)
+        city_id: The city ID (from get_cities output) or city name
 
     Governor must already be appointed. Takes several turns to establish.
     """
@@ -1194,7 +1205,7 @@ async def assign_governor(ctx: Context, governor_type: str, city_id: int) -> str
         ctx,
         "assign_governor",
         {"governor_type": governor_type, "city_id": city_id},
-        lambda: gs.assign_governor(governor_type, city_id),
+        lambda: _with_city(gs, city_id, lambda cid: gs.assign_governor(governor_type, cid)),
     )
 
 
@@ -1286,6 +1297,23 @@ async def send_envoy(ctx: Context, player_id: int) -> str:
     gs = _get_game(ctx)
     return await _logged(
         ctx, "send_envoy", {"player_id": player_id}, lambda: gs.send_envoy(player_id)
+    )
+
+
+@mcp.tool()
+async def levy_military(ctx: Context, player_id: int) -> str:
+    """Levy the military of a city-state you are suzerain of (costs gold).
+
+    Args:
+        player_id: The city-state's player ID (from get_city_states)
+
+    The city-state's units join you for a limited number of turns. Reports
+    the cost and the units granted; a refusal says why (not suzerain, levy
+    already active, not enough gold, at war with it).
+    """
+    gs = _get_game(ctx)
+    return await _logged(
+        ctx, "levy_military", {"player_id": player_id}, lambda: gs.levy_military(player_id)
     )
 
 
@@ -1595,6 +1623,7 @@ async def set_policies(ctx: Context, assignments: str) -> str:
 
     Wildcard slots can accept any policy type. Military slots accept
     military policies, economic slots accept economic policies, etc.
+    Obsolete cards (a newer unlocked card replaces them) are refused.
     """
     gs = _get_game(ctx)
 
@@ -1691,7 +1720,7 @@ async def form_alliance(
 @mcp.tool()
 async def city_action(
     ctx: Context,
-    city_id: int,
+    city_id: int | str,
     action: str,
     target_x: Optional[int] = None,
     target_y: Optional[int] = None,
@@ -1699,7 +1728,7 @@ async def city_action(
     """Issue a command to a city.
 
     Args:
-        city_id: City ID (from get_cities output)
+        city_id: City ID (from get_cities output) or city name
         action: Currently supported: 'attack' (city ranged attack)
         target_x: Target X coordinate (required for attack)
         target_y: Target Y coordinate (required for attack)
@@ -1723,7 +1752,9 @@ async def city_action(
                 ctx,
                 "city_attack",
                 {"city_id": city_id, "x": target_x, "y": target_y},
-                lambda: gs.city_attack(city_id, target_x, target_y),
+                lambda: _with_city(
+                    gs, city_id, lambda cid: gs.city_attack(cid, target_x, target_y)
+                ),
             )
             _get_camera(ctx).push(target_x, target_y, "city attack")
             return result
@@ -1746,14 +1777,16 @@ async def unit_action(
     target_x: Optional[int] = None,
     target_y: Optional[int] = None,
     improvement: Optional[str] = None,
+    target_unit_id: Optional[int] = None,
 ) -> str:
     """Issue a command to a unit.
 
     Args:
         unit_id: The unit's composite ID (from get_units output)
-        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, project_production (alias sacrifice_charges), teleport, spread_religion
+        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, project_production (alias sacrifice_charges), teleport, spread_religion, form_corps, form_army
         target_x: Target X coordinate (required for move/attack/trade_route/teleport)
         target_y: Target Y coordinate (required for move/attack/trade_route/teleport)
+        target_unit_id: Partner unit id for form_corps/form_army (instead of target_x/target_y)
         improvement: Improvement type for builders (required for improve), e.g.
             IMPROVEMENT_FARM, IMPROVEMENT_MINE, IMPROVEMENT_QUARRY,
             IMPROVEMENT_PLANTATION, IMPROVEMENT_CAMP, IMPROVEMENT_PASTURE,
@@ -1771,6 +1804,9 @@ async def unit_action(
         owns the district the builder stands on. Once per city per turn. Reports
         project progress before/after and charges left.
     For spread_religion: spreads religion at current tile. Missionaries/Apostles only.
+    For form_corps/form_army: merges a unit of the same type (target_unit_id, or the
+        unit on target_x/target_y, adjacent) into this one. Needs Nationalism (corps)
+        or Mobilization (army); a refusal gives the game's reasons and the legal partners.
     For build_route: builds road/railroad on current tile. Military Engineers only. No charges used; costs 1 Iron + 1 Coal per railroad tile.
     For fortify/skip/found_city/automate/heal/alert/sleep/delete: no target needed.
     heal = fortify until healed (auto-wake at full HP).
@@ -1786,6 +1822,8 @@ async def unit_action(
         params["target_y"] = target_y
     if improvement:
         params["improvement"] = improvement
+    if target_unit_id is not None:
+        params["target_unit_id"] = target_unit_id
 
     async def _run():
         match action.lower():
@@ -1839,8 +1877,18 @@ async def unit_action(
                 if target_x is None or target_y is None:
                     return "Error: teleport requires target_x and target_y of the destination city"
                 return await gs.teleport_to_city(unit_index, target_x, target_y)
+            case "form_corps" | "form_army":
+                if target_unit_id is None and (target_x is None or target_y is None):
+                    return f"Error: {action} requires target_unit_id or target_x and target_y"
+                return await gs.form_formation(
+                    unit_index,
+                    lq.FORMATIONS[action.lower()],
+                    target_x,
+                    target_y,
+                    target_unit_id,
+                )
             case _:
-                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, project_production (alias sacrifice_charges), teleport, spread_religion"
+                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, project_production (alias sacrifice_charges), teleport, spread_religion, form_corps, form_army"
 
     result = await _logged(ctx, "unit_action", params, _run)
     if (
@@ -1876,7 +1924,7 @@ async def skip_remaining_units(ctx: Context, exclude_ids: str = "") -> str:
 @mcp.tool()
 async def set_city_production(
     ctx: Context,
-    city_id: int,
+    city_id: int | str,
     item_type: str,
     item_name: str,
     target_x: int | None = None,
@@ -1885,7 +1933,7 @@ async def set_city_production(
     """Set what a city should produce.
 
     Args:
-        city_id: City ID (from get_cities output)
+        city_id: City ID (from get_cities output) or city name
         item_type: UNIT, BUILDING, DISTRICT, or PROJECT
         item_name: e.g. UNIT_WARRIOR, BUILDING_MONUMENT, DISTRICT_CAMPUS, PROJECT_LAUNCH_EARTH_SATELLITE
         target_x: X coordinate for district/wonder placement (required for districts — use get_district_advisor to find best tile)
@@ -1902,8 +1950,10 @@ async def set_city_production(
         ctx,
         "set_city_production",
         params,
-        lambda: gs.set_city_production(
-            city_id, item_type, item_name, target_x, target_y
+        lambda: _with_city(
+            gs,
+            city_id,
+            lambda cid: gs.set_city_production(cid, item_type, item_name, target_x, target_y),
         ),
     )
 
@@ -1911,7 +1961,7 @@ async def set_city_production(
 @mcp.tool()
 async def purchase_item(
     ctx: Context,
-    city_id: int,
+    city_id: int | str,
     item_type: str,
     item_name: str,
     yield_type: str = "YIELD_GOLD",
@@ -1919,7 +1969,7 @@ async def purchase_item(
     """Purchase a unit or building instantly with gold or faith.
 
     Args:
-        city_id: City ID (from get_cities output)
+        city_id: City ID (from get_cities output) or city name
         item_type: UNIT or BUILDING
         item_name: e.g. UNIT_WARRIOR, BUILDING_MONUMENT
         yield_type: YIELD_GOLD (default) or YIELD_FAITH
@@ -1936,7 +1986,9 @@ async def purchase_item(
             "item_name": item_name,
             "yield_type": yield_type,
         },
-        lambda: gs.purchase_item(city_id, item_type, item_name, yield_type),
+        lambda: _with_city(
+            gs, city_id, lambda cid: gs.purchase_item(cid, item_type, item_name, yield_type)
+        ),
     )
 
 
@@ -2527,11 +2579,11 @@ async def get_trade_destinations(ctx: Context, unit_id: int) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_district_advisor(ctx: Context, city_id: int, district_type: str) -> str:
+async def get_district_advisor(ctx: Context, city_id: int | str, district_type: str) -> str:
     """Show best tiles to place a district with adjacency bonuses.
 
     Args:
-        city_id: City ID (from get_cities)
+        city_id: City ID (from get_cities) or city name
         district_type: e.g. DISTRICT_CAMPUS, DISTRICT_HOLY_SITE, DISTRICT_INDUSTRIAL_ZONE
 
     Returns valid placement tiles ranked by adjacency bonus.
@@ -2540,7 +2592,7 @@ async def get_district_advisor(ctx: Context, city_id: int, district_type: str) -
     gs = _get_game(ctx)
 
     async def _run():
-        result = await gs.get_district_advisor(city_id, district_type)
+        result = await gs.get_district_advisor(await gs.resolve_city_id(city_id), district_type)
         if isinstance(result, str):
             return f"Error: {result}"  # propagate specific error reason
         narrated = nr.narrate_district_advisor(result, district_type)
@@ -2559,11 +2611,11 @@ async def get_district_advisor(ctx: Context, city_id: int, district_type: str) -
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_wonder_advisor(ctx: Context, city_id: int, wonder_name: str) -> str:
+async def get_wonder_advisor(ctx: Context, city_id: int | str, wonder_name: str) -> str:
     """Show best tiles to place a wonder with displacement cost analysis.
 
     Args:
-        city_id: City ID (from get_cities output)
+        city_id: City ID (from get_cities output) or city name
         wonder_name: Wonder building type, e.g. BUILDING_CHICHEN_ITZA, BUILDING_ORSZAGHAZ
 
     Returns valid placement tiles ranked by displacement cost (lowest = best):
@@ -2575,7 +2627,7 @@ async def get_wonder_advisor(ctx: Context, city_id: int, wonder_name: str) -> st
     gs = _get_game(ctx)
 
     async def _run():
-        placements = await gs.get_wonder_advisor(city_id, wonder_name)
+        placements = await gs.get_wonder_advisor(await gs.resolve_city_id(city_id), wonder_name)
         if isinstance(placements, str):
             return f"Error: {placements}"  # propagate budget/error string
         narrated = nr.narrate_wonder_advisor(placements, wonder_name)
@@ -2599,11 +2651,11 @@ async def get_wonder_advisor(ctx: Context, city_id: int, wonder_name: str) -> st
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_purchasable_tiles(ctx: Context, city_id: int) -> str:
+async def get_purchasable_tiles(ctx: Context, city_id: int | str) -> str:
     """List tiles a city can purchase with gold.
 
     Args:
-        city_id: City ID (from get_cities)
+        city_id: City ID (from get_cities) or city name
 
     Shows cost, terrain, and resources for each purchasable tile.
     Tiles with luxury/strategic resources are listed first.
@@ -2611,18 +2663,18 @@ async def get_purchasable_tiles(ctx: Context, city_id: int) -> str:
     gs = _get_game(ctx)
 
     async def _run():
-        tiles = await gs.get_purchasable_tiles(city_id)
+        tiles = await gs.get_purchasable_tiles(await gs.resolve_city_id(city_id))
         return nr.narrate_purchasable_tiles(tiles)
 
     return await _logged(ctx, "get_purchasable_tiles", {"city_id": city_id}, _run)
 
 
 @mcp.tool()
-async def purchase_tile(ctx: Context, city_id: int, x: int, y: int) -> str:
+async def purchase_tile(ctx: Context, city_id: int | str, x: int, y: int) -> str:
     """Buy a tile for a city with gold.
 
     Args:
-        city_id: City ID
+        city_id: City ID or city name
         x: Tile X coordinate
         y: Tile Y coordinate
 
@@ -2633,7 +2685,7 @@ async def purchase_tile(ctx: Context, city_id: int, x: int, y: int) -> str:
         ctx,
         "purchase_tile",
         {"city_id": city_id, "x": x, "y": y},
-        lambda: gs.purchase_tile(city_id, x, y),
+        lambda: _with_city(gs, city_id, lambda cid: gs.purchase_tile(cid, x, y)),
     )
     _get_camera(ctx).push(x, y, f"purchase tile ({x},{y})")
     return result
@@ -2641,12 +2693,12 @@ async def purchase_tile(ctx: Context, city_id: int, x: int, y: int) -> str:
 
 @mcp.tool()
 async def swap_tile(
-    ctx: Context, city_id: int, x: int | None = None, y: int | None = None
+    ctx: Context, city_id: int | str, x: int | None = None, y: int | None = None
 ) -> str:
     """Move one of your tiles from another of your cities to this city (free).
 
     Args:
-        city_id: City that should take the tile
+        city_id: City that should take the tile (id or name)
         x: Tile X coordinate (omit x and y to list the tiles this city can take)
         y: Tile Y coordinate
 
@@ -2661,15 +2713,16 @@ async def swap_tile(
     if x is None or y is None:
 
         async def _list():
-            tiles = await gs.get_swappable_tiles(city_id)
-            return nr.narrate_swappable_tiles(city_id, tiles)
+            cid = await gs.resolve_city_id(city_id)
+            tiles = await gs.get_swappable_tiles(cid)
+            return nr.narrate_swappable_tiles(cid, tiles)
 
         return await _logged(ctx, "swap_tile", {"city_id": city_id}, _list)
     result = await _logged(
         ctx,
         "swap_tile",
         {"city_id": city_id, "x": x, "y": y},
-        lambda: gs.swap_tile(city_id, x, y),
+        lambda: _with_city(gs, city_id, lambda cid: gs.swap_tile(cid, x, y)),
     )
     _get_camera(ctx).push(x, y, f"swap tile ({x},{y})")
     return result
@@ -2726,7 +2779,8 @@ async def get_great_people(ctx: Context) -> str:
     """See available Great People and recruitment progress.
 
     Shows which Great People are available, their recruitment cost,
-    and which civilization (if any) is recruiting them.
+    and which civilization (if any) is recruiting them. Abilities are the
+    game's own text; each person's individual_id is on their header line.
     """
     gs = _get_game(ctx)
 
@@ -2764,7 +2818,7 @@ async def recruit_great_person(ctx: Context, individual_id: int) -> str:
     """Recruit a Great Person using accumulated GP points.
 
     Args:
-        individual_id: The individual's ID (from get_great_people output, shown after ability)
+        individual_id: The individual's ID (from get_great_people output, on the person's own line)
 
     Requires enough Great Person points for that class.
     The GP spawns in your capital. Use get_great_people to check [CAN RECRUIT] status.
@@ -2965,11 +3019,11 @@ async def get_religion_spread(ctx: Context) -> str:
 
 
 @mcp.tool()
-async def set_city_focus(ctx: Context, city_id: int, focus: str) -> str:
+async def set_city_focus(ctx: Context, city_id: int | str, focus: str) -> str:
     """Set a city's citizen yield priority.
 
     Args:
-        city_id: City ID
+        city_id: City ID or city name
         focus: One yield or a comma list, e.g. "food,production". Options:
                food, production, gold, science, culture, faith, default.
 
@@ -2986,18 +3040,18 @@ async def set_city_focus(ctx: Context, city_id: int, focus: str) -> str:
         ctx,
         "set_city_focus",
         {"city_id": city_id, "focus": focus},
-        lambda: gs.set_city_focus(city_id, focus),
+        lambda: _with_city(gs, city_id, lambda cid: gs.set_city_focus(cid, focus)),
     )
 
 
 @mcp.tool()
 async def lock_tile(
-    ctx: Context, city_id: int, x: int, y: int, lock: bool = True
+    ctx: Context, city_id: int | str, x: int, y: int, lock: bool = True
 ) -> str:
     """Lock or unlock a citizen on a tile (city screen's lock icon).
 
     Args:
-        city_id: City ID
+        city_id: City ID or city name
         x: Tile X coordinate
         y: Tile Y coordinate
         lock: True (default) to work and lock the tile, False to unlock it
@@ -3014,18 +3068,18 @@ async def lock_tile(
         ctx,
         "lock_tile",
         {"city_id": city_id, "x": x, "y": y, "lock": lock},
-        lambda: gs.lock_tile(city_id, x, y, lock),
+        lambda: _with_city(gs, city_id, lambda cid: gs.lock_tile(cid, x, y, lock)),
     )
     _get_camera(ctx).push(x, y, f"lock tile ({x},{y})")
     return result
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_citizen_audit(ctx: Context, city_id: int | None = None) -> str:
+async def get_citizen_audit(ctx: Context, city_id: int | str | None = None) -> str:
     """Audit how each city's citizens are placed on tiles.
 
     Args:
-        city_id: Limit to one city (default: all cities)
+        city_id: Limit to one city, by id or name (default: all cities)
 
     Per city: yield focus, population, food surplus, worked vs free tiles
     (district tiles ignored), the 2 worst unlocked worked tiles and 2 best
@@ -3037,7 +3091,8 @@ async def get_citizen_audit(ctx: Context, city_id: int | None = None) -> str:
     gs = _get_game(ctx)
 
     async def _run():
-        return nr.narrate_citizen_audit(await gs.get_citizen_audit(city_id))
+        cid = None if city_id is None else await gs.resolve_city_id(city_id)
+        return nr.narrate_citizen_audit(await gs.get_citizen_audit(cid))
 
     return await _logged(ctx, "get_citizen_audit", {"city_id": city_id}, _run)
 

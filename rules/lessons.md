@@ -47,7 +47,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Don't slot a policy card that a newer unlocked card makes obsolete; the game strips it at turn processing even though `set_policies` reports success.
   - **Why:** T113-T116 Rome game, Urban Planning went into wildcard slot 4 three times and was gone each next turn, because The Enlightenment had unlocked Rationalism (which obsoletes it). The slot sat empty for 3 turns.
-  - **Check:** Before slotting, `run_lua` (InGame) over `GameInfo.ObsoletePolicies()` for the card and `Players[me]:GetCulture():IsPolicyUnlocked(GameInfo.Policies[o.ObsoletePolicy].Index)`; re-read `get_policies` at the start of the next turn.
+  - **Check:** `get_policies` tags obsolete cards `[OBSOLETE: replaced by X]` and `set_policies` refuses them (`ERR:POLICY_OBSOLETE`); still re-read `get_policies` at the start of the next turn.
 
 - **Rule:** Don't quote a building's, unit's or policy's effects from memory; read them from the game (the in-game tooltip text via `Locale.Lookup(GameInfo.Buildings[x].Description)` or its modifiers) before planning around them.
   - **Why:** T127 Rome game, I said the Intelligence Agency makes spies start promoted; it actually gives +1 Spy and spy capacity, better spy op odds, +1 Governor Title and the Monarchic Legacy card (user correction with a screenshot). Its internal name `BUILDING_GOV_SPIES` also hid it from my search.
@@ -55,9 +55,9 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
   - **Also:** Some policies are government-exclusive (`GameInfo.Policy_GovernmentExclusives_XP2`): New Deal is Democracy-only, so I planned around it for 20 turns while on Monarchy (T171). Check exclusives and the current government before a plan depends on a card.
   - **Also:** Upgrades and units can need a strategic resource we don't have: Bombard -> Artillery needs 1 Oil each (T170). Check the unit's resource cost before planning a siege around an upgrade.
 
-- **Rule:** In `get_great_people` output, the `(individual_id: N)` line comes after its person's block; confirm the id by name before patronizing.
+- **Rule:** Confirm a Great Person's id by name before patronizing.
   - **Why:** T129 Rome game, I meant to buy Brunelleschi (Great Engineer, 2 charges of +315 production on wonders) and used the id printed under the Great Merchant's block, buying Raja Todar Mal for 1340 faith instead.
-  - **Check:** `get_great_people` and read the id on the line right after the target's `Patronize:` line; the result line names who was patronized, so stop if it's the wrong name.
+  - **Check:** `get_great_people` now prints `(individual_id: N)` on each person's header line; match the id to the name there. The result line names who was patronized, so stop if it's the wrong name.
 
 - **Rule:** When `get_game_overview` shows era score below the Dark Age threshold, start buying era score that turn; the era can end on any turn.
   - **Why:** T162 Rome game, the overview showed 136 vs Dark Age <149 and I put it off; the Atomic Era began T169 and we entered a Dark Age, which flipped Shedet's loyalty from -6.6 to +7.7/t and stalled the plan to take it by loyalty.
