@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import os
 import statistics
 from pathlib import Path
@@ -106,17 +107,62 @@ def _match_via(rows: list[dict], calls: list[dict]) -> None:
             r["_via"] = pick["via"]
 
 
-def _tool_rows(log_dir: Path, game: str | None) -> list[dict]:
+# Larger magnitudes are treated as malformed (also keeps float() safe).
+MAX_SANE = 10**18
+
+
+def _num(v: Any) -> float | None:
+    """A finite number from an int, float or numeric string, else None.
+    Anything that fails to convert (huge ints, junk text) is None."""
+    if isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, str):
+            v = float(v.strip())
+        if isinstance(v, (int, float)):
+            f = float(v)
+            if math.isfinite(f) and abs(f) <= MAX_SANE:
+                return f
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _int(v: Any) -> int | None:
+    n = _num(v)
+    return int(n) if n is not None and n == int(n) else None
+
+
+def _tool_rows(
+    log_dir: Path, game: str | None, skipped: dict[str, int] | None = None
+) -> list[dict]:
+    """Tool-call rows for ``game`` (exact id). Rows with a missing or
+    non-numeric ts or turn are dropped and counted in ``skipped["log_rows"]``;
+    a bad (non-numeric or negative) duration counts as 0 and is tallied in
+    ``skipped["bad_durations"]``."""
+    game = game or None
     rows: list[dict] = []
     for f in sorted(log_dir.glob("log_*.jsonl")):
         for r in _read_jsonl(f):
-            if r.get("type") != "tool_call" or not isinstance(r.get("ts"), (int, float)):
+            if r.get("type") != "tool_call":
                 continue
-            if game and game not in str(r.get("game", "")):
+            if game and game != str(r.get("game", "")):
                 continue
-            dur = (r.get("duration_ms") or 0) / 1000.0
-            r["_end"] = float(r["ts"])
-            r["_start"] = r["_end"] - dur
+            ts = _num(r.get("ts"))
+            turn = _int(r.get("turn"))
+            if ts is None or turn is None:
+                if skipped is not None:
+                    skipped["log_rows"] = skipped.get("log_rows", 0) + 1
+                continue
+            raw = r.get("duration_ms")
+            d_ms = _num(raw)
+            if raw is not None and (d_ms is None or d_ms < 0) and skipped is not None:
+                skipped["bad_durations"] = skipped.get("bad_durations", 0) + 1
+            dur = max(d_ms or 0.0, 0.0) / 1000.0
+            r["ts"] = ts
+            r["turn"] = turn
+            r["_end"] = ts
+            r["_start"] = ts - dur
             r["_dur"] = dur
             params = r.get("params")
             via = params.get("_via") if isinstance(params, dict) else None
@@ -132,6 +178,7 @@ def _median(xs: list[float]) -> float:
 
 def _diary_cities(log_dir: Path, game: str | None) -> dict[int, tuple[str, int]]:
     """Latest city count per turn for the agent's civ: {turn: (timestamp, cities)}."""
+    game = game or None
     best: dict[int, tuple[str, int]] = {}
     for f in sorted(log_dir.glob("diary_*.jsonl")):
         if f.stem.endswith("_cities"):
@@ -139,12 +186,15 @@ def _diary_cities(log_dir: Path, game: str | None) -> dict[int, tuple[str, int]]
         for r in _read_jsonl(f):
             if not r.get("is_agent") or "turn" not in r or "cities" not in r:
                 continue
-            if game and game not in str(r.get("game", "")):
+            if game and game != str(r.get("game", "")):
                 continue
             ts = str(r.get("timestamp", ""))
-            t = int(r["turn"])
+            t = _int(r["turn"])
+            n = _int(r["cities"])
+            if t is None or n is None:
+                continue
             if t not in best or ts >= best[t][0]:
-                best[t] = (ts, int(r["cities"]))
+                best[t] = (ts, n)
     return best
 
 
@@ -155,6 +205,7 @@ def compute(
     calls_path: Path | None = None,
 ) -> dict:
     log_dir = Path(log_dir)
+    game = game or None  # an empty id means "not given"
     rows = _tool_rows(log_dir, game)
     if game is None and rows:
         # Default to the most recently played game so runs don't mix.

@@ -284,6 +284,19 @@ def cmd_stats(args: argparse.Namespace) -> int:
     from civ_mcp.scripting import stats
 
     log_dir = Path.home() / ".civ6-mcp"
+    if args.tokens:
+        from civ_mcp.scripting import tokens
+
+        d = tokens.compute(
+            log_dir,
+            game=args.game,
+            last=args.last,
+            transcripts_dir=args.transcripts,
+            codex_dir=args.codex_logs,
+            gemini_dir=args.gemini_logs,
+        )
+        print(tokens.render(d))
+        return 0
     print(stats.render(stats.compute(log_dir, game=args.game, last=args.last)))
     return 0
 
@@ -347,6 +360,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("stats", help="time and benchmark stats")
     s.add_argument("--game")
     s.add_argument("--last", type=int)
+    s.add_argument("--tokens", action="store_true", help="per-turn token usage report")
+    s.add_argument("--transcripts", type=Path, help="Claude transcripts dir (with --tokens)")
+    s.add_argument("--codex-logs", type=Path, help="codex-agent log dir (with --tokens)")
+    s.add_argument("--gemini-logs", type=Path, help="gemini-agent log dir (with --tokens)")
     s.set_defaults(fn=cmd_stats)
     return p
 

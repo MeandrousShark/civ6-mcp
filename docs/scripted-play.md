@@ -68,6 +68,13 @@ sessions.
 | `civ orders [--dry-run]` | Apply standing orders (city queues, research, builders, marches) |
 | `civ review` | Inputs for the 5-turn strategic review |
 | `civ stats [--game G] [--last N]` | Seconds per turn (model vs tool), calls per turn, city benchmarks |
+| `civ stats --tokens [--game G] [--last N] [--transcripts DIR] [--codex-logs DIR] [--gemini-logs DIR]` | Token usage per turn from Claude Code transcripts (main and subagents), codex and gemini logs; see below |
+
+`civ stats --tokens` reads the game's tool-call logs for the turn timeline and joins token usage to it. Analytics only.
+
+- Sources: Claude Code transcripts (main session and `subagents/`; default dir is the project's folder under `~/.claude/projects`, override with `--transcripts` or `CIV_TRANSCRIPTS_DIR`), codex-agent logs (`--codex-logs` / `CIV_CODEX_LOGS_DIR`, default `~/.local/state/codex-agent`, one total per run) and gemini-agent logs (`--gemini-logs` / `CIV_GEMINI_LOGS_DIR`; they carry no counts, so runs show as tokens unknown).
+- `--game` must match the game id exactly. `--last N` limits the turn tables (totals, batches, top turns); the "Outside game" line always covers the whole game.
+- Tokens count as play when a game tool call is running or ended less than 600s before. A successful `end_turn` ("Turn A -> B") belongs to turn A while it runs and turn B after. Tokens in the game's dates with no such call are "outside game" (coding sessions) and left out of the tables. Malformed rows are skipped and counted in the footer.
 
 ## Scripts
 

@@ -163,3 +163,33 @@ def test_turn_split_across_sessions_is_one_row(tmp_path):
     assert [t["turn"] for t in d["turns"]] == [5]
     t = d["turns"][0]
     assert t["calls"] == 4 and t["tool_s"] == 4.0 and t["model_s"] == 4.0
+
+
+def test_game_filter_is_exact_and_bad_rows_skipped(tmp_path):
+    rows = [
+        _row(T0 + 1, 1, "get_units", 1000, game="g1"),
+        _row(T0 + 2, 2, "get_units", 1000, game="g10"),
+        _row(T0 + 3, "x", "get_units", 1000, game="g1"),
+        _row(T0 + 4, 1, "get_units", "fast", game="g1"),
+        {"type": "tool_call", "game": "g1", "tool": "t", "ts": T0 + 5},
+    ]
+    _w(tmp_path / "log_g1_s1.jsonl", rows)
+    d = stats.compute(tmp_path, game="g1")
+    assert [t["turn"] for t in d["turns"]] == [1]
+    assert d["totals"]["calls"] == 2
+
+
+def test_huge_values_and_bad_durations_and_empty_game(tmp_path):
+    rows = [
+        _row(T0 + 1, 1, "get_units", 1000, game="g1"),
+        _row(T0 + 2, 10**309, "get_units", 1000, game="g1"),
+        _row(T0 + 3, 1, "get_units", "slow", game="g1"),
+        _row(T0 + 50, 2, "get_units", 1000, game="g2"),
+    ]
+    _w(tmp_path / "log_g1_s1.jsonl", rows)
+    skipped: dict[str, int] = {}
+    kept = stats._tool_rows(tmp_path, "g1", skipped)
+    assert len(kept) == 2
+    assert skipped == {"log_rows": 1, "bad_durations": 1}
+    d = stats.compute(tmp_path, game="")
+    assert d["game"] == "g2"
