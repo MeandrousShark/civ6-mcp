@@ -229,6 +229,8 @@ def test_a_stale_row_without_game_state_behind_it_does_not_block_after_a_restart
     for diag in (
         "DIAG|pending_deal=false incoming_items=none session=-1 queued=false",
         "DIAG|pending_deal=false incoming_items=? session=? queued=?",
+        # HasQueuedSession is global (some other AI), so it never corroborates
+        "DIAG|pending_deal=false incoming_items=none session=-1 queued=true",
     ):
         conn = DiagConn()
         conn.diag = diag
@@ -240,7 +242,6 @@ def test_a_stale_row_without_game_state_behind_it_does_not_block_after_a_restart
     for diag in (
         "DIAG|pending_deal=true incoming_items=none session=-1 queued=false",
         "DIAG|pending_deal=false incoming_items=none session=9 queued=false",
-        "DIAG|pending_deal=false incoming_items=none session=-1 queued=true",
     ):
         conn = DiagConn()
         conn.diag = diag
@@ -257,3 +258,20 @@ def test_the_armed_path_still_blocks_without_corroboration(tmp_path):
     with open(csv, "a") as fh:
         fh.write(PENDING_ROW)
     assert asyncio.run(_end_turn_gate(gs)) is not None
+
+
+def test_another_ais_open_or_queued_session_does_not_corroborate_a_stale_row(
+    tmp_path, monkeypatch, caplog
+):
+    # Stale row from AI 3; the global queue check shows a queued session and an
+    # open session (belonging to other AIs), while the reads about AI 3 are empty.
+    csv = _csv(tmp_path)
+    csv.write_text(HEADER + PENDING_ROW)
+    monkeypatch.setenv("CIV_MCP_DIPLOMACY_LOG", str(csv))
+    conn = DiagConn()
+    conn.diag = "DIAG|pending_deal=false incoming_items=none session=-1 queued=true"
+    conn.queue_reply = ["DQ|0|70|true|2|g1"]
+    gs = GameState(conn)  # type: ignore[arg-type]
+    with caplog.at_level("WARNING"):
+        assert asyncio.run(gs.pending_ai_statements()) == []
+    assert "treating it as stale" in caplog.text

@@ -592,7 +592,13 @@ async def _send_step(
 def _counter_result(name: str, lines: list[str]) -> str:
     we_give = [line.split("|", 1)[1] for line in lines if line.startswith("WEGIVE|")]
     they_give = [line.split("|", 1)[1] for line in lines if line.startswith("THEYGIVE|")]
-    terms = _terms(we_give, they_give) or "\nCounter terms unreadable (the game left no incoming terms)."
+    terms = _terms(we_give, they_give)
+    if not terms:
+        return (
+            f"COUNTER|{name} answered with an adjusted deal, but its terms could not "
+            "be read from the game; nothing was accepted. Check the deal screen "
+            "before sending anything again."
+        )
     return (
         f"COUNTER|{name} did not accept the proposal as made and countered; nothing "
         f"was accepted.{terms}\nSend the trade again with these terms to take it."

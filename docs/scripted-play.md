@@ -279,8 +279,9 @@ the exact terms of the deal this call built:
   marked when the server starts, so if no trade call or load has marked it in
   this process (the MCP restarted with the game running) the current turn's
   rows anywhere in the log count while the Lua recorder is installed, but only
-  block `end_turn` when the game backs them up for that AI (an open session, a
-  queued session or a pending deal); otherwise a warning is logged, since the
+  block `end_turn` when the game backs them up for that same AI (an open
+  session with it or a pending deal with it; `HasQueuedSession` is global and
+  never counts); otherwise a warning is logged, since the
   log survives loads and a same-turn reload can leave an old row behind. After a load
   nothing earlier counts. While such a reply is pending the trade flow keeps
   polling, and a pending check runs right before every CloseSession, close
@@ -288,6 +289,11 @@ the exact terms of the deal this call built:
   each from Python), as does every diplomacy-view close command (the delayed close, the pre-end-turn close, and each state attempt and the InGame fallback inside the close helper). Nothing is closed, and `end_turn` refuses before the sweep
   and again after it. If it never clears, wait, answer it in the diplomacy
   screen, or reload the last autosave.
+  Known limit: `GameConnection._execute_and_collect` (connection.py) resends a
+  command once after reconnecting a dead socket, and that resend does not
+  re-run the guard, so a reply that lands exactly across a reconnect can still
+  see a view-close command sent twice. Restructuring the connection for it was
+  judged out of scope.
 - `CIV_MCP_DIPLOMACY_LOG` sets the CSV path; otherwise the newest of the
   Proton, Windows and macOS log paths is used. A missing log just means the
   CSV half of the check finds nothing.

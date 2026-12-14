@@ -1354,8 +1354,10 @@ class GameState:
         state already has the trade recorder (a trade call ran in this game
         session, maybe from an earlier process): the current turn's rows
         anywhere in the log, but only when the game itself backs them up for
-        that AI (an open or queued session, or a pending deal). The log keeps
-        rows across loads, so an old row alone only warns. After a load
+        that AI (an open session with it, or a pending deal with it; both are
+        per-player reads). HasQueuedSession is global and names no player, so it
+        never corroborates. The log keeps rows across loads, so an old row alone
+        only warns. After a load
         (disarm) nothing earlier counts.
         """
         armed = self._diplo_gen is not None and check.gen == self._diplo_gen
@@ -1379,13 +1381,12 @@ class GameState:
             sid = fields.get("session", "-1").lstrip("-")
             if (
                 fields.get("pending_deal") == "true"
-                or fields.get("queued") == "true"
                 or (sid.isdigit() and int(fields["session"]) >= 0)
             ):
                 return rows
         log.warning(
             "DiplomacyManager.csv shows a pending reply this turn (%s) but the game "
-            "shows no open session, queued session or pending deal; treating it as "
+            "shows no open session or pending deal with that AI; treating it as "
             "stale and not blocking",
             describe_pending(rows),
         )

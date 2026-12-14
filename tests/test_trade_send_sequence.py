@@ -578,7 +578,8 @@ def test_adjusted_with_no_incoming_terms_is_a_counter_on_the_inspect_path():
     conn.incoming = False
     out = asyncio.run(_gs(conn).propose_trade(3, GOLD_10, []))
     assert out.startswith("COUNTER|"), out
-    assert "unreadable" in out
+    assert "could not be read" in out and "Check the deal screen" in out
+    assert "Send the trade again" not in out
     assert conn.sends == ["inspect"] and "accept" not in conn.steps
 
 
@@ -588,5 +589,6 @@ def test_adjusted_with_no_incoming_terms_is_a_counter_after_proposed():
     conn.incoming = False
     conn.response = [response_event("ADJUSTED", "NONE", PROPOSED)]
     out = asyncio.run(_gs(conn).propose_trade(3, GOLD_10, []))
-    assert out.startswith("COUNTER|") and "unreadable" in out
+    assert out.startswith("COUNTER|") and "could not be read" in out
+    assert "Send the trade again" not in out
     assert conn.sends == ["inspect", "propose"] and "accept" not in conn.steps
