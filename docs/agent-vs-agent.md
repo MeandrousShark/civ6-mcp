@@ -34,6 +34,8 @@ No multiplayer is needed. No binary patching. Works on macOS and Windows.
 
 FireTuner's TCP listener (port 4318) is **hard-disabled at the C++ engine level** for all multiplayer modes — LAN, Internet, and Hot-Seat. This is an intentional anti-cheat measure with no known config override. The Archipelago mod developers independently confirmed there is no workaround.
 
+Tested 2026-12-13 (GS on Linux/Proton): in a hotseat game the tuner listens on 4319 instead of 4318 and answers the `APP:` identity handshake, but `LSQ:` returns no Lua states and the game then crashes (EXCEPTION_ACCESS_VIOLATION reading 0x0). Same result at the between-seats curtain and mid-turn.
+
 The only path to agent-vs-agent is single-player puppeteering.
 
 ---
