@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 
 from civ_mcp.lua._helpers import (
     _LUA_RES_VISIBLE,
@@ -12,6 +13,7 @@ from civ_mcp.lua._helpers import (
     _lua_get_unit,
     _lua_get_unit_gamecore,
     lua_ident,
+    lua_int,
 )
 from civ_mcp.lua.models import (
     BuilderInfo,
@@ -974,20 +976,28 @@ print("{SENTINEL}")
 """
 
 
-def build_fortify_remaining_units() -> str:
+def _exclude_lua(exclude_ids: Iterable[int]) -> str:
+    """Lua table literal of unit ids to leave alone, e.g. ``{[12]=true,[40]=true}``."""
+    ids = sorted({lua_int(i, "unit id") for i in exclude_ids})
+    return "{" + ",".join(f"[{i}]=true" for i in ids) + "}"
+
+
+def build_fortify_remaining_units(exclude_ids: Iterable[int] = ()) -> str:
     """Fortify/heal combat units with remaining moves (InGame context).
 
     Tries to fortify (or heal if damaged) combat units. Non-combat units
     and units that can't fortify are left for skip_remaining_units to handle.
+    Units in exclude_ids are left untouched.
     """
     return """
 local me = Game.GetLocalPlayer()
+local excluded = EXCLUDE_TABLE
 local fortified = 0
 local healed = 0
 local healHash = GameInfo.UnitOperations["UNITOPERATION_HEAL"] and GameInfo.UnitOperations["UNITOPERATION_HEAL"].Hash
 for _, unit in Players[me]:GetUnits():Members() do
     local x = unit:GetX()
-    if x ~= -9999 and unit:GetMovesRemaining() > 0 then
+    if x ~= -9999 and unit:GetMovesRemaining() > 0 and not excluded[unit:GetID()] then
         local info = GameInfo.Units[unit:GetType()]
         local isCombat = info and info.Combat > 0
         if isCombat then
@@ -1011,24 +1021,37 @@ for _, unit in Players[me]:GetUnits():Members() do
 end
 print("OK:FORTIFIED|" .. fortified .. " fortified, " .. healed .. " healing")
 print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
+""".replace("EXCLUDE_TABLE", _exclude_lua(exclude_ids)).replace("{SENTINEL}", SENTINEL)
 
 
-def build_skip_remaining_units() -> str:
-    """Skip all units with moves remaining (GameCore context — FinishMoves for each)."""
+def build_skip_remaining_units(exclude_ids: Iterable[int] = ()) -> str:
+    """Skip all units with moves remaining (GameCore context, FinishMoves for each).
+
+    Units in exclude_ids are left alone (still counted in ``left``).
+    """
     return """
 local me = Game.GetLocalPlayer()
+local excluded = EXCLUDE_TABLE
 local count = 0
+local left = 0
 for _, unit in Players[me]:GetUnits():Members() do
     local x = unit:GetX()
     if x ~= -9999 and unit:GetMovesRemaining() > 0 then
-        UnitManager.FinishMoves(unit)
-        count = count + 1
+        if excluded[unit:GetID()] then
+            left = left + 1
+        else
+            UnitManager.FinishMoves(unit)
+            count = count + 1
+        end
     end
 end
-print("OK:SKIPPED|" .. count .. " units")
+if left > 0 then
+    print("OK:SKIPPED|" .. count .. " units, " .. left .. " left alone (excluded)")
+else
+    print("OK:SKIPPED|" .. count .. " units")
+end
 print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
+""".replace("EXCLUDE_TABLE", _exclude_lua(exclude_ids)).replace("{SENTINEL}", SENTINEL)
 
 
 def build_automate_explore(unit_index: int) -> str:

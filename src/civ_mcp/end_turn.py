@@ -26,6 +26,85 @@ WC_HANDLER_CHECK_LUA = (
 )
 
 
+async def _special_session_message(
+    gs: GameState, status: lq.WorldCongressStatus | None = None
+) -> str | None:
+    """Agenda text when a special session is waiting on our votes, else None.
+
+    InGame query (unless status is given): only call before the request or
+    once polling has gone quiet, never in a tight loop while AI turns run.
+    """
+    if status is None:
+        try:
+            status = await gs.get_world_congress()
+        except Exception:
+            log.debug("Special session check failed", exc_info=True)
+            return None
+    if not (status.special_session and status.session_blocked):
+        return None
+    return (
+        "Turn paused: World Congress SPECIAL SESSION is open and end_turn is waiting for your "
+        "votes. Call vote_special_session(votes=...) (it submits and resumes the "
+        "congress), then end_turn() again. Do not wait.\n\n"
+        + nr.narrate_world_congress(status)
+    )
+
+
+async def _special_session_segment(gs: GameState) -> str:
+    """GameCore-only turn segment hint: "special", "other" or "unknown"."""
+    try:
+        lines = await gs.conn.execute_read(lq.build_special_session_segment_probe())
+    except Exception:
+        log.debug("Special session segment probe failed", exc_info=True)
+        return "unknown"
+    for l in lines:
+        if l.startswith("WC_SEGMENT|"):
+            return l.split("|", 1)[1]
+    return "unknown"
+
+
+SPECIAL_PROBE_INTERVAL = 15.0  # seconds between InGame confirms while polling
+SPECIAL_PROBE_START = 45.0  # InGame-only probing waits this long
+
+
+async def _poll_special_session(
+    gs: GameState, state: dict[str, float], waited: float
+) -> str | None:
+    """Agenda text if a special session opened while we poll, else None.
+
+    Called every poll until the turn advances. The cheap GameCore segment
+    probe runs each time; the InGame confirm runs at most once per
+    SPECIAL_PROBE_INTERVAL, when GameCore sees the segment or (if it can't
+    tell) after SPECIAL_PROBE_START seconds. A failed confirm is retried at
+    the next interval.
+    """
+    segment = await _special_session_segment(gs)
+    if segment == "other":
+        return None
+    if segment == "unknown" and waited < SPECIAL_PROBE_START:
+        return None
+    if waited - state.get("last", -1e9) < SPECIAL_PROBE_INTERVAL:
+        return None
+    state["last"] = waited
+    return await _special_session_message(gs)
+
+
+async def _first_blocker_hint(gs: GameState) -> str:
+    """' Blocked by X (hint).' for the first end-turn blocker, or ''."""
+    try:
+        name = lq.parse_first_end_turn_blocker(
+            await gs.conn.execute_write(lq.build_first_end_turn_blocker())
+        )
+    except Exception:
+        log.debug("First blocker query failed", exc_info=True)
+        return ""
+    if not name:
+        return ""
+    display = name.replace("ENDTURN_BLOCKING_", "").replace("_", " ").title()
+    hint = lq.BLOCKING_TOOL_MAP.get(name)
+    return f" Blocked by: {display}" + (f" ({hint})." if hint else ".")
+
+
 async def _cast_wc_votes_if_in_session(gs: GameState) -> tuple[str | None, bool]:
     """Cast queued World Congress votes if the session is open now.
 
@@ -50,11 +129,61 @@ async def _cast_wc_votes_if_in_session(gs: GameState) -> tuple[str | None, bool]
             "end_turn() again."
         ), True
     if result == "WC_SPECIAL_SESSION":
+        agenda = await _special_session_message(gs)
         return (
-            "World Congress special session (proposals) is in progress; queued "
-            "resolution votes don't cover it. Vote in the game, then end_turn() again."
-        ), False
+            agenda
+            or (
+                "World Congress special session (proposals) is in progress; queued "
+                "resolution votes don't cover it. Use vote_special_session(...), "
+                "then end_turn() again."
+            ),
+            False,
+        )
     return None, result == "WC_ALREADY_VOTED"
+
+
+async def _world_congress_gate(gs: GameState) -> str | None:
+    """Message that stops end_turn until World Congress votes are in, else None.
+
+    A regular session that fires this turn needs queued votes. A special
+    session needs vote_special_session while its blocker is up. Once a
+    session is open, only live rows (not is_passed) are an agenda; history
+    rows from the last session don't prompt again, and a session with no
+    live rows is left to the session blocker (blocker loop), which only
+    lets the turn through when no session blocker remains.
+    """
+    wc_status = await gs.get_world_congress()
+    if wc_status.special_session:
+        # Once the session blocker is gone our votes are in.
+        if wc_status.session_blocked:
+            return await _special_session_message(gs, wc_status)
+        return None
+    if wc_status.is_in_session:
+        agenda = [r for r in wc_status.resolutions if not r.is_passed]
+    elif wc_status.turns_until_next <= 0:
+        # Before the session opens the rows are last session's results, but
+        # the handler must be registered before ACTION_ENDTURN opens it.
+        agenda = list(wc_status.resolutions)
+    else:
+        return None
+    if not agenda:
+        return None
+    # The handler removes itself after voting, so also accept a
+    # vote already cast this turn (e.g. end_turn paused afterwards).
+    handler_lines = await gs.conn.execute_write(WC_HANDLER_CHECK_LUA)
+    handler_set = any("HANDLER_SET" in l for l in handler_lines)
+    if not handler_set:
+        return (
+            f"World Congress fires this turn ({len(agenda)} resolution(s), {wc_status.favor} favor). "
+            f"Use get_world_congress() to review resolutions and targets, "
+            f"then queue_wc_votes() to register your votes, "
+            f"then call end_turn() again."
+        )
+    if wc_status.is_in_session:
+        cast_msg, _ = await _cast_wc_votes_if_in_session(gs)
+        if cast_msg:
+            return cast_msg
+    return None
 
 
 async def _can_end_despite_blockers(
@@ -707,28 +836,9 @@ async def execute_end_turn(gs: GameState) -> str:
     #     The WC session opens+closes within ACTION_ENDTURN synchronously,
     #     so we MUST register a handler BEFORE sending ACTION_ENDTURN.
     try:
-        wc_status = await gs.get_world_congress()
-        if wc_status.turns_until_next <= 0 or wc_status.is_in_session:
-            n_res = len(wc_status.resolutions) if wc_status.resolutions else 0
-            # Skip gate when WC fires with 0 resolutions — nothing to vote on
-            if n_res == 0 and not wc_status.is_in_session:
-                log.info("WC fires this turn with 0 resolutions — auto-proceeding")
-            else:
-                # The handler removes itself after voting, so also accept a
-                # vote already cast this turn (e.g. end_turn paused afterwards).
-                handler_lines = await gs.conn.execute_write(WC_HANDLER_CHECK_LUA)
-                handler_set = any("HANDLER_SET" in l for l in handler_lines)
-                if not handler_set:
-                    return (
-                        f"World Congress fires this turn ({n_res} resolution(s), {wc_status.favor} favor). "
-                        f"Use get_world_congress() to review resolutions and targets, "
-                        f"then queue_wc_votes() to register your votes, "
-                        f"then call end_turn() again."
-                    )
-                if wc_status.is_in_session:
-                    cast_msg, _ = await _cast_wc_votes_if_in_session(gs)
-                    if cast_msg:
-                        return cast_msg
+        wc_msg = await _world_congress_gate(gs)
+        if wc_msg:
+            return wc_msg
     except Exception:
         log.debug("WC imminence check failed", exc_info=True)
 
@@ -1332,11 +1442,17 @@ async def execute_end_turn(gs: GameState) -> str:
             break
 
     if not advanced and sent_now and await _end_turn_request_dropped(gs, turn_before):
+        # A special session holds the turn open; the request is still in flight.
+        agenda = await _special_session_message(gs)
+        if agenda:
+            return agenda
         gs._pending_end_turn = False
         gs._pending_end_turn_from = None
+        blocker = await _first_blocker_hint(gs)
         return (
             "End turn request was not accepted by the game (still our turn and no "
-            "other player is taking theirs). Something on screen may be blocking it, "
+            "other player is taking theirs)."
+            f"{blocker} Something on screen may be blocking it, "
             "e.g. a leader, deal or popup screen; check get_pending_diplomacy / "
             "dismiss_popup, then end_turn again."
         )
@@ -1347,6 +1463,7 @@ async def execute_end_turn(gs: GameState) -> str:
         # 10 min total: AI can take several minutes on large maps with wars.
         # Quick polls early (catch fast turns), then escalate to 30s intervals.
         diplomacy_probed = False
+        special_state: dict[str, float] = {}
         cumulative_wait = 4.0  # Phase 1 already waited ~4s
         for delay in [
             2.0,
@@ -1391,6 +1508,11 @@ async def execute_end_turn(gs: GameState) -> str:
             ):
                 advanced = True
                 break
+            # A special session holds the turn until we vote; keep probing
+            # until the turn advances (it can open late, or a check can fail).
+            agenda = await _poll_special_session(gs, special_state, cumulative_wait)
+            if agenda:
+                return agenda
             # Check for game-over during longer polling intervals.
             # An opponent victory (Science, Culture, etc.) fires during
             # their turn — without this we'd wait the full 9-min timeout.
@@ -1435,6 +1557,11 @@ async def execute_end_turn(gs: GameState) -> str:
     # Phase 3: After ~5 min, now safe to check InGame state.
     # AI processing either completed (blocker is on our side) or is
     # truly hung.  Do ONE round of InGame checks, not a loop.
+    if not advanced:
+        agenda = await _special_session_message(gs)
+        if agenda:
+            return agenda
+
     if not advanced:
         # Check for AI diplomatic proposals (reuses the same helper
         # as the early Phase 2 probe — Phase 3 is the fallback if the

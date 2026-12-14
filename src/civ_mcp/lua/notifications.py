@@ -6,6 +6,23 @@ from civ_mcp.lua._helpers import SENTINEL
 from civ_mcp.lua.models import GameNotification
 
 
+# Lua helper: name of NotificationManager.GetFirstEndTurnBlocking via EndTurnBlockingTypes.
+_FIRST_BLOCKER_FN = """
+local function firstBlockerName(me)
+    local bname = nil
+    pcall(function()
+        local bt = NotificationManager.GetFirstEndTurnBlocking(me)
+        if bt and bt ~= 0 then
+            for k, v in pairs(EndTurnBlockingTypes) do
+                if v == bt then bname = k break end
+            end
+        end
+    end)
+    return bname
+end
+"""
+
+
 def build_end_turn_blocking_query() -> str:
     """Check for ALL EndTurnBlocking notifications (InGame context).
 
@@ -61,21 +78,14 @@ def build_end_turn_preflight() -> str:
     ``ENDTURN_OK`` or ``ENDTURN_BLOCKED|reason; reason``.
     """
     return """
+FIRST_BLOCKER_FN
 local me = Game.GetLocalPlayer()
 local reasons = {}
 local okBusy, busy = pcall(function() return UI.IsProcessingMessages() end)
 if okBusy and busy then table.insert(reasons, "the game is busy processing messages") end
 local okCan, can = pcall(function() return UI.CanEndTurn() end)
 if okCan and can == false then
-    local bname = nil
-    pcall(function()
-        local bt = NotificationManager.GetFirstEndTurnBlocking(me)
-        if bt and bt ~= 0 then
-            for k, v in pairs(EndTurnBlockingTypes) do
-                if v == bt then bname = k break end
-            end
-        end
-    end)
+    local bname = firstBlockerName(me)
     table.insert(reasons, "UI.CanEndTurn() is false (blocked by " .. (bname or "an unknown end-turn blocker") .. ")")
 end
 for i = 0, 62 do
@@ -95,7 +105,27 @@ local ddv = ContextPtr:LookUpControl("/InGame/DiplomacyDealView")
 if ddv and not ddv:IsHidden() then table.insert(reasons, "a trade deal screen is open") end
 if #reasons == 0 then print("ENDTURN_OK") else print("ENDTURN_BLOCKED|" .. table.concat(reasons, "; ")) end
 print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
+""".replace("FIRST_BLOCKER_FN", _FIRST_BLOCKER_FN).replace("{SENTINEL}", SENTINEL)
+
+
+def build_first_end_turn_blocker() -> str:
+    """Name the first end-turn blocker (InGame context).
+
+    Prints ``FIRST_BLOCKER|ENDTURN_BLOCKING_X`` (empty name when none).
+    """
+    return """
+FIRST_BLOCKER_FN
+print("FIRST_BLOCKER|" .. (firstBlockerName(Game.GetLocalPlayer()) or ""))
+print("{SENTINEL}")
+""".replace("FIRST_BLOCKER_FN", _FIRST_BLOCKER_FN).replace("{SENTINEL}", SENTINEL)
+
+
+def parse_first_end_turn_blocker(lines: list[str]) -> str | None:
+    """Parse ``FIRST_BLOCKER|`` into the blocker type name, or None."""
+    for line in lines:
+        if line.startswith("FIRST_BLOCKER|"):
+            return line.split("|", 1)[1].strip() or None
+    return None
 
 
 def build_turn_activity_query() -> str:

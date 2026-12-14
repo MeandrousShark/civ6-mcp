@@ -1256,6 +1256,16 @@ class CongressProposal:
     target_name: str
     proposal_type: int
     description: str
+    type_name: str = ""  # e.g. WC_EMERGENCY_NUCLEAR
+    name: str = ""
+    can_upvote: bool = True
+    can_downvote: bool = True
+    hostile: bool = False  # a yes vote means war on the target
+    hostile_unknown: bool = False  # emergency terms unreadable: treat as war
+    emergency_name: str = ""
+    emergency_goal: str = ""
+    emergency_buffs: str = ""  # e.g. "All Members will go to War with the Target."
+    emergency_turns_left: int = -1
 
 
 @dataclass
@@ -1269,6 +1279,8 @@ class WorldCongressStatus:
     favor_costs: list[int]  # [0, 10, 30, 60, 100, 150]
     resolutions: list[CongressResolution]
     proposals: list[CongressProposal]
+    special_session: bool = False  # stage 2: emergency proposals
+    session_blocked: bool = False  # the session end-turn blocker is still up
 
 
 # --- Scattered dataclasses (originally defined mid-file near their builders) ---

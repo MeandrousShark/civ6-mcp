@@ -52,6 +52,11 @@ from civ_mcp.lua.cities import (  # noqa: F401
 )
 from civ_mcp.lua.congress import (  # noqa: F401
     build_congress_submit,
+    build_special_session_segment_probe,
+    build_special_session_state,
+    build_special_session_vote,
+    normalize_special_votes,
+    parse_special_session_state,
     build_congress_vote,
     build_cast_wc_votes_now,
     build_register_wc_voter,
@@ -272,6 +277,8 @@ from civ_mcp.lua.notifications import (  # noqa: F401
     NOTIFICATION_TOOL_MAP,
     build_end_turn,
     build_end_turn_preflight,
+    build_first_end_turn_blocker,
+    parse_first_end_turn_blocker,
     build_turn_activity_query,
     parse_turn_activity,
     build_end_turn_blocking_query,

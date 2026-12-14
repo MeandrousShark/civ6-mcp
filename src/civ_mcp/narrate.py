@@ -1694,33 +1694,101 @@ def narrate_trade_destinations(dests: list[lq.TradeDestination]) -> str:
     return "\n".join(lines)
 
 
+def _wc_outcome_line(r: lq.CongressResolution) -> str:
+    outcome = "A" if r.winner == 0 else "B" if r.winner == 1 else "?"
+    effect = r.effect_a if r.winner == 0 else r.effect_b if r.winner == 1 else ""
+    chosen = f" ({r.chosen_thing})" if r.chosen_thing else ""
+    return f"  {r.name} - Outcome {outcome}{chosen}: {effect}"
+
+
+def _wc_cost_line(status: lq.WorldCongressStatus) -> str:
+    """Cumulative favor cost per vote count, cut off at what we can't afford."""
+    costs = status.favor_costs
+    if not (costs and len(costs) > 1):
+        return (
+            f"Favor: {status.favor} | Vote costs (cumulative): "
+            "1 vote=free, 2=10, 3=30, 4=60, 5=100, 6=150, 7=210, 8=280, 9=360, 10=450, 11=550"
+        )
+    entries = []
+    for i, c in enumerate(costs):
+        n = i + 1  # costs[i] is the cumulative cost of n votes
+        entries.append("1 vote=free" if n == 1 and c == 0 else f"{n} votes={c}")
+        if c > status.favor:
+            break  # stop showing costs we can't afford
+    return f"Favor: {status.favor} | Vote costs (cumulative): {', '.join(entries)}"
+
+
+def _narrate_special_proposals(proposals: list[lq.CongressProposal]) -> list[str]:
+    lines = [
+        "",
+        "Special session proposals (vote with vote_special_session; "
+        "votes > 0 = up/YES, votes < 0 = down/NO; the game needs a vote on every proposal that "
+        "allows one):",
+    ]
+    for i, p in enumerate(proposals, 1):
+        title = p.name or p.type_name or "Proposal"
+        lines.append(f"  #{i} {title} [{p.type_name}]")
+        lines.append(
+            f"     sender={p.sender_id} ({p.sender_name}) -> "
+            f"target={p.target_id} ({p.target_name})"
+        )
+        if p.description:
+            lines.append(f"     {p.description}")
+        rights = (
+            f"up {'allowed' if p.can_upvote else 'BLOCKED'}, "
+            f"down {'allowed' if p.can_downvote else 'BLOCKED'}"
+        )
+        lines.append(f"     Votes: {rights}")
+        if p.emergency_name or p.emergency_goal:
+            turns = (
+                f", {p.emergency_turns_left} turns"
+                if p.emergency_turns_left >= 0
+                else ""
+            )
+            goal = f" - goal: {p.emergency_goal}" if p.emergency_goal else ""
+            lines.append(f"     Emergency: {p.emergency_name}{turns}{goal}")
+        if p.hostile:
+            lines.append(
+                f"     !!! HOSTILE EMERGENCY: YES = you join and go to WAR with "
+                f"{p.target_name}. {p.emergency_buffs}".rstrip()
+            )
+            lines.append(
+                "     (vote_special_session refuses an up vote on this unless confirm_war=True)"
+            )
+        elif p.hostile_unknown:
+            lines.append(
+                f"     !!! COULD NOT CONFIRM EMERGENCY TERMS: treat YES as war with "
+                f"{p.target_name}. {p.emergency_buffs}".rstrip()
+            )
+            lines.append(
+                "     (vote_special_session refuses an up vote on this unless confirm_war=True)"
+            )
+        elif p.emergency_buffs:
+            lines.append(f"     Terms: {p.emergency_buffs}")
+        lines.append(
+            f'     -> vote_special_session(votes=\'[{{"sender": {p.sender_id}, '
+            f'"target": {p.target_id}, "votes": 1}}]\')'
+        )
+    return lines
+
+
 def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
     lines = []
     imminent = not status.is_in_session and status.turns_until_next <= 0
 
     if status.is_in_session or imminent:
-        if status.is_in_session:
+        if status.special_session:
+            lines.append(
+                "World Congress: SPECIAL SESSION OPEN (emergency proposals; "
+                "end_turn is waiting for your votes!)"
+            )
+        elif status.is_in_session:
             lines.append("World Congress: IN SESSION (vote required!)")
         else:
             lines.append(
                 "World Congress: FIRES THIS TURN — use queue_wc_votes() before end_turn()!"
             )
-        # Build clear cost table: "N votes = X favor total"
-        costs = status.favor_costs
-        if costs and len(costs) > 1:
-            cost_entries = []
-            for i, c in enumerate(costs):
-                n = i + 1  # 1-indexed vote count
-                if n == 1:
-                    cost_entries.append("1 vote=free")
-                else:
-                    cost_entries.append(f"{n}={c}")
-                if c > status.favor:
-                    break  # stop showing costs we can't afford
-            costs_str = ", ".join(cost_entries)
-        else:
-            costs_str = "1 vote=free, 2=10, 3=30, 4=60, 5=100, 6=150, 7=210, 8=280, 9=360, 10=450, 11=550"
-        lines.append(f"Favor: {status.favor} | Vote costs (cumulative): {costs_str}")
+        lines.append(_wc_cost_line(status))
     else:
         if status.turns_until_next >= 0:
             lines.append(
@@ -1730,67 +1798,66 @@ def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
             lines.append("World Congress: Not yet convened")
         lines.append(f"Favor: {status.favor}")
 
-    if status.resolutions:
-        lines.append("")
-        for i, r in enumerate(status.resolutions, 1):
-            if status.is_in_session:
-                # Active session — show full voting details
-                lines.append(f"Resolution #{i}: {r.name} (hash: {r.resolution_hash})")
-                lines.append(f"  Target type: {r.target_kind}")
-                if r.effect_a:
-                    lines.append(f"  Option A: {r.effect_a}")
-                if r.effect_b:
-                    lines.append(f"  Option B: {r.effect_b}")
-                if r.possible_targets:
-                    tgt_strs = []
-                    for t in r.possible_targets:
-                        if ":" in t:
-                            tid, tname = t.split(":", 1)
-                            tgt_strs.append(f"[target={tid}] {tname}")
-                        else:
-                            tgt_strs.append(t)
-                    lines.append(f"  Targets: {', '.join(tgt_strs)}")
-                lines.append(
-                    f'  -> queue_wc_votes(votes=\'[{{"hash": {r.resolution_hash}, "option": 1or2, "target": 0, "votes": 1}}]\')'
-                )
-            elif imminent:
-                # Imminent but not yet in session — resolutions are LAST SESSION's passed outcomes
-                # Show as active effects, not as upcoming votes
-                outcome = "A" if r.winner == 0 else "B" if r.winner == 1 else "?"
-                effect = (
-                    r.effect_a if r.winner == 0 else r.effect_b if r.winner == 1 else ""
-                )
-                chosen = f" ({r.chosen_thing})" if r.chosen_thing else ""
-                lines.append(f"  {r.name} — Outcome {outcome}{chosen}: {effect}")
-            else:
-                outcome = "A" if r.winner == 0 else "B" if r.winner == 1 else "?"
-                effect = (
-                    r.effect_a if r.winner == 0 else r.effect_b if r.winner == 1 else ""
-                )
-                chosen = f" ({r.chosen_thing})" if r.chosen_thing else ""
-                lines.append(f"  {r.name} — Outcome {outcome}{chosen}: {effect}")
+    # In a session, resolved rows (IsNew=false) are last session's results
+    voting = [r for r in status.resolutions if status.is_in_session and not r.is_passed]
+    decided = [r for r in status.resolutions if r not in voting]
 
+    if voting and not status.special_session:
+        lines.append("")
+        for i, r in enumerate(voting, 1):
+            lines.append(f"Resolution #{i}: {r.name} (hash: {r.resolution_hash})")
+            lines.append(f"  Target type: {r.target_kind}")
+            if r.effect_a:
+                lines.append(f"  Option A: {r.effect_a}")
+            if r.effect_b:
+                lines.append(f"  Option B: {r.effect_b}")
+            if r.possible_targets:
+                tgt_strs = []
+                for t in r.possible_targets:
+                    if ":" in t:
+                        tid, tname = t.split(":", 1)
+                        tgt_strs.append(f"[target={tid}] {tname}")
+                    else:
+                        tgt_strs.append(t)
+                lines.append(f"  Targets: {', '.join(tgt_strs)}")
+            lines.append(
+                f'  -> queue_wc_votes(votes=\'[{{"hash": {r.resolution_hash}, "option": 1or2, "target": 0, "votes": 1}}]\')'
+            )
+
+    if decided:
+        lines.append("")
+        if status.is_in_session:
+            lines.append("Last session's results (already decided, NOT up for vote):")
+        lines.extend(_wc_outcome_line(r) for r in decided)
         if imminent:
             lines.append("")
             lines.append(
                 "NOTE: Above are ACTIVE EFFECTS from last session. Upcoming resolutions will be different."
             )
-            lines.append(
-                "The handler resolves targets at runtime during the WC session."
-            )
+
+    if imminent and not status.special_session:
+        if not decided:
             lines.append("")
-            lines.append(
-                'To vote: queue_wc_votes(votes=\'[{"hash": <hash>, "option": 1or2, "target": <player_id>, "votes": N}, ...]\')'
-            )
-            lines.append(
-                "Common hashes: Diplomatic Victory = 334823573. Use get_diplomacy for player IDs."
-            )
-            lines.append("Then call end_turn() — handler fires during WC processing.")
+        lines.append("The handler resolves targets at runtime during the WC session.")
+        lines.append("")
+        lines.append(
+            'To vote: queue_wc_votes(votes=\'[{"hash": <hash>, "option": 1or2, "target": <player_id>, "votes": N}, ...]\')'
+        )
+        lines.append(
+            "Common hashes: Diplomatic Victory = 334823573. Use get_diplomacy for player IDs."
+        )
+        lines.append("Then call end_turn(); the handler fires during WC processing.")
 
     if status.proposals:
-        lines.append("\nProposals:")
-        for p in status.proposals:
-            lines.append(f"  {p.sender_name} -> {p.target_name}: {p.description}")
+        if status.special_session:
+            lines.extend(_narrate_special_proposals(status.proposals))
+        else:
+            lines.append("\nProposals:")
+            for p in status.proposals:
+                lines.append(f"  {p.sender_name} -> {p.target_name}: {p.description}")
+    elif status.special_session:
+        lines.append("")
+        lines.append("No proposals are listed for this special session.")
 
     return "\n".join(lines)
 

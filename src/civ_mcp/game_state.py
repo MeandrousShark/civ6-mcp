@@ -607,17 +607,22 @@ class GameState:
         lines = await self.conn.execute_read(lua)
         return _action_result(lines)
 
-    async def skip_remaining_units(self) -> str:
+    async def skip_remaining_units(self, exclude_ids: str = "") -> str:
+        """Fortify/skip units with moves left, leaving exclude_ids alone.
+
+        exclude_ids: comma-separated unit ids (the ones get_units shows).
+        """
+        excluded = _parse_id_list(exclude_ids, "exclude_ids")
         # First try to fortify/heal combat units (InGame context)
         fortify_result = ""
         try:
-            lua_fort = lq.build_fortify_remaining_units()
+            lua_fort = lq.build_fortify_remaining_units(excluded)
             fort_lines = await self.conn.execute_write(lua_fort)
             fortify_result = _action_result(fort_lines)
         except Exception as e:
             log.debug("Fortify remaining failed: %s", e)
         # Then skip anything still with moves (GameCore context)
-        lua = lq.build_skip_remaining_units()
+        lua = lq.build_skip_remaining_units(excluded)
         lines = await self.conn.execute_read(lua)
         skip_result = _action_result(lines)
         if fortify_result and not fortify_result.startswith("Error"):
@@ -1572,6 +1577,56 @@ class GameState:
             )
         return result
 
+    async def vote_special_session(
+        self, votes: list[dict], confirm_war: bool = False, submit: bool = True
+    ) -> str:
+        """Vote on special-session (emergency) proposals, then read back.
+
+        votes: [{"sender": id, "target": id, "votes": signed int}]. Hostile
+        emergencies refuse an up vote unless confirm_war is set.
+        """
+        parsed = lq.normalize_special_votes(votes)
+        lua = lq.build_special_session_vote(parsed, confirm_war, submit)
+        result = _action_result(await self.conn.execute_write(lua))
+        if not result.startswith("SPECIAL_VOTES|"):
+            return result
+        parts = result.split("|")
+        count, cost, before = int(parts[1]), int(parts[2]), int(parts[3])
+        msg = (
+            f"Special session: sent {count} vote(s), expected cost {cost} favor "
+            f"(favor before: {before})."
+        )
+        if not submit:
+            return msg + " Not submitted yet; call again with submit=True to finish."
+        await asyncio.sleep(1.0)
+        try:
+            state = lq.parse_special_session_state(
+                await self.conn.execute_write(lq.build_special_session_state())
+            )
+        except Exception:
+            log.debug("Special session readback failed", exc_info=True)
+            state = None
+        msg += " Submitted and resumed the congress (ACTION_ENDTURN)."
+        if state is None:
+            return msg + " Readback failed; check get_world_congress."
+        msg += f" Favor now {state['favor']} (spent {before - state['favor']})."
+        blocker = state["blocker"].replace("ENDTURN_BLOCKING_", "")
+        if state["session_blocked"]:
+            msg += (
+                " WARNING: the World Congress session blocker is still up; the game "
+                "may not have taken the votes. Check get_world_congress."
+            )
+        elif blocker:
+            msg += f" First end-turn blocker now: {blocker}."
+        else:
+            msg += " No end-turn blocker remains."
+        if state.get("scan_failed"):
+            msg += (
+                " Note: the blocker scan failed, so this used the first-blocker "
+                "API only; confirm with get_world_congress."
+            )
+        return msg + f" Turn {state['turn']}. Call end_turn() to continue."
+
     async def cast_wc_votes_now(self) -> str:
         """Cast queued World Congress votes if a session is open right now.
 
@@ -2104,6 +2159,19 @@ def log_diplomacy_view_close(result: str, where: str) -> None:
         log.warning("Diplomacy view close (%s) did not release the view: %s", where, result)
     elif not result.startswith("IDLE"):
         log.info("Diplomacy view close (%s): %s", where, result)
+
+
+def _parse_id_list(text: str, what: str) -> list[int]:
+    """Parse a comma/space separated list of ints; empty text gives []."""
+    out: list[int] = []
+    for tok in re.split(r"[,\s]+", text or ""):
+        if not tok:
+            continue
+        try:
+            out.append(int(tok))
+        except ValueError:
+            raise ValueError(f"{what}: {tok!r} is not an integer unit id") from None
+    return out
 
 
 def _action_result(lines: list[str]) -> str:

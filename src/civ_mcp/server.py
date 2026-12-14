@@ -1832,15 +1832,23 @@ async def unit_action(
 
 
 @mcp.tool()
-async def skip_remaining_units(ctx: Context) -> str:
+async def skip_remaining_units(ctx: Context, exclude_ids: str = "") -> str:
     """Skip all units that still have moves remaining.
 
     Useful after diplomacy encounters invalidate all standing orders.
-    Uses GameCore FinishMoves on each unit — fast, reliable, no async issues.
+    Uses GameCore FinishMoves on each unit: fast, reliable, no async issues.
+
+    Args:
+        exclude_ids: Comma-separated unit ids to leave alone (e.g. "12,40"),
+            for units you are still moving yourself. They keep their moves
+            and still block end_turn until you act on them.
     """
     gs = _get_game(ctx)
     return await _logged(
-        ctx, "skip_remaining_units", {}, lambda: gs.skip_remaining_units()
+        ctx,
+        "skip_remaining_units",
+        {"exclude_ids": exclude_ids},
+        lambda: gs.skip_remaining_units(exclude_ids),
     )
 
 
@@ -2799,6 +2807,10 @@ async def get_world_congress(ctx: Context) -> str:
     Shows whether congress is in session, resolutions to vote on (with options A/B
     and possible targets), turns until next session, and your diplomatic favor.
     When in session, use queue_wc_votes to register votes before end_turn.
+    Last session's results are listed separately and are not up for a vote.
+    A special session (emergencies) lists proposals with sender/target ids,
+    which vote directions are allowed and a warning for hostile emergencies
+    (YES = war on the target); vote on those with vote_special_session.
     """
     gs = _get_game(ctx)
 
@@ -2838,6 +2850,45 @@ async def queue_wc_votes(ctx: Context, votes: str) -> str:
         return await gs.queue_wc_votes(vote_list)
 
     return await _logged(ctx, "queue_wc_votes", {"votes": vote_list}, _run)
+
+
+@mcp.tool()
+async def vote_special_session(
+    ctx: Context, votes: str, confirm_war: bool = False, submit: bool = True
+) -> str:
+    """Vote on a World Congress special session (emergency proposals).
+
+    Use when get_world_congress or end_turn reports a SPECIAL SESSION. These
+    sessions cannot be pre-queued with queue_wc_votes.
+
+    Args:
+        votes: JSON list, e.g. '[{"sender": 3, "target": 5, "votes": 2}]'.
+            sender/target are the player ids shown in get_world_congress;
+            votes is signed: positive = up (YES), negative = down (NO).
+            Like the game's popup, a vote is required on every eligible
+            proposal (the error lists missing ones); use [] only when none
+            is eligible. Extra votes cost favor (cumulative table in
+            get_world_congress).
+        confirm_war: Required to up-vote a HOSTILE emergency (YES makes you
+            join and go to war with the target) or one whose terms could not
+            be confirmed. Refused otherwise.
+        submit: Submit and resume the congress after voting (default True).
+            Set False to send votes first and submit in a later call.
+
+    Costs favor. Reads back favor spent and the remaining end-turn blocker.
+    """
+    gs = _get_game(ctx)
+    vote_list = json.loads(votes)
+
+    async def _run():
+        return await gs.vote_special_session(vote_list, confirm_war, submit)
+
+    return await _logged(
+        ctx,
+        "vote_special_session",
+        {"votes": vote_list, "confirm_war": confirm_war, "submit": submit},
+        _run,
+    )
 
 
 # ---------------------------------------------------------------------------
