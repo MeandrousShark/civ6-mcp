@@ -222,6 +222,71 @@ up the MCP server too.
   can't land in an unrelated call.
 - `CIV_MCP_LEGACY_DRAIN=1` restores the old timed drains entirely.
 
+## Diplomacy queue guard
+
+Trade calls run as separate paced steps (`src/civ_mcp/trade_flow.py`): open
+the session, wait for the AI's acknowledgement, send the deal, wait for the
+answer, then close. After every trade call and before every `end_turn`, the
+tools check for an AI diplomacy request queued toward us that never started
+(`DiplomacyManager.HasQueuedSession` plus the game's `DiplomacyManager.csv`).
+That state hangs the AI's next turn, so `end_turn` refuses with "reload the
+last autosave before ending the turn".
+
+`propose_trade` (send mode) follows the deal screen
+(`DLC/Expansion2/UI/Replacements/DiplomacyDealView.lua`) and only ever accepts
+the exact terms of the deal this call built:
+
+- It sends INSPECT first, as the screen's auto-propose does (lines 144-195),
+  and waits for the processed answer. The send chunk prints the keys of the
+  deal it built (`SIDE|KIND|amount|name|duration`) and sends nothing if they
+  differ from the request, durations included. Only gold, gold per turn,
+  resources, favor and Open Borders can be verified; any other item is
+  refused before anything is sent.
+- An INSPECT refusal (REJECTED or EQUALIZE_FAILED) ends the call with
+  `REJECTED`. The screen hides Accept and Propose after a refusal against an
+  AI (the `cantAccept` test, lines 441-448); the REJECTED to PROPOSED branch
+  at lines 530-535 is reachable only against a human opponent.
+- On ACCEPTED, the accept chunk compares the incoming deal with the built keys
+  as a multiset (durations too) and calls `DealManager.AreWorkingDealsEqual`
+  (the screen's own check before `SendWorkingDeal(ACCEPTED)`, lines 536-545);
+  any difference sends nothing. The screen copies the AI's answer into the
+  outgoing deal, so that call alone would be circular; the built keys are the
+  real reference.
+- An ADJUSTED answer is always a counter, even when its terms match the
+  built ones, and so is any incoming deal that differs: the call returns
+  `COUNTER|...` with its terms and accepts nothing (the screen's ADJUSTED
+  branch, lines 580-583, is a negotiation turn, not an acceptance). To take
+  it, send the trade again with the counter's terms. The accept chunk cannot
+  run without the built terms (it prints `ERR:NO_EXPECTED_TERMS` and sends
+  nothing), and a failed read of the incoming deal stops the call with an
+  error instead of looking like "nothing incoming".
+- Only when INSPECT was accepted with nothing incoming does it send PROPOSED
+  as a second statement; that answer is held to the same rule, and an AI that
+  enacts the deal by itself is confirmed from state changes.
+- It never sends or accepts while `HasPendingDeal` is true (it waits a few
+  seconds, then refuses). A bare first-statement PROPOSED is what left the
+  AI's reply pending in the live test.
+
+- An AI reply logged "Adding to pending" with no later "Processing Statement"
+  with the same turn, sender, receiver, initiator, type, subtype and response
+  (seen live: America's POSITIVE after a proposed deal) also makes `end_turn` refuse, even though the
+  CSV alone is otherwise warn-only. Only replies to exchanges we started count.
+  Rows written since a trade call armed the watch count; the watch is not
+  marked when the server starts, so if no trade call or load has marked it in
+  this process (the MCP restarted with the game running) the current turn's
+  rows anywhere in the log count while the Lua recorder is installed. After a load
+  nothing earlier counts. While such a reply is pending the trade flow keeps
+  polling, and a pending check runs right before every CloseSession, close
+  retry, deal clear and view close (the sweep lists sessions in Lua and closes
+  each from Python), as does the delayed diplomacy-view close (after its wait) and the pre-end-turn view close. Nothing is closed, and `end_turn` refuses before the sweep
+  and again after it. If it never clears, wait, answer it in the diplomacy
+  screen, or reload the last autosave.
+- `CIV_MCP_DIPLOMACY_LOG` sets the CSV path; otherwise the newest of the
+  Proton, Windows and macOS log paths is used. A missing log just means the
+  CSV half of the check finds nothing.
+- `CIV_MCP_SKIP_DIPLOMACY_QUEUE_CHECK=1` turns the check off, for false
+  positives.
+
 ## Known issues
 
 Open as of the end of the Rome game (T213); tool-fix batches B and C
@@ -241,7 +306,6 @@ Open as of the end of the Rome game (T213); tool-fix batches B and C
   (InGame) the turn before (see `rules/lessons.md`).
 - `get_builder_tasks` can suggest mines on forested or rainforest hills.
 - `Plan.load` crashes if `commit_window` in the plan file isn't an object.
-- `restart_and_load` and `kill_game` match the native Linux process names only.
 
 ## Dev notes
 

@@ -215,8 +215,10 @@ those buildings for every type.
 - Trade route slots: Foreign Trade civic +1, then +1 per city with a Market or
   Lighthouse (max +1 per city; the district alone gives nothing). Building the
   first Market/Lighthouse is how you add routes.
-- Fill every trade route slot. Domestic routes into new/small cities until they
-  reach ~pop 8, then international for gold. Compare yields in `get_trade_destinations`.
+- Fill every trade route slot. Domestic route yields go to the ORIGIN city, so to
+  feed a new/small city, start the route there (rebase the trader with `teleport`)
+  and send it to a developed city, until it reaches ~pop 8; then international for gold
+  (user correction, game 2). Compare yields in `get_trade_destinations`.
   - Domestic: +1 food +1 production from the city center, +1 food per Campus/Holy
     Site/Theater, +1 production per Commercial Hub/Harbor/IZ/Encampment.
   - International: +3 gold from the city center and each Commercial Hub/Harbor,

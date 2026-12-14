@@ -27,10 +27,11 @@ For the `civ` daemon (setup, commands, sandbox notes, known tool bugs), read `do
 
 ## Coordinate System
 
-**Hex grid: (X, Y) where higher Y = visually south.**
-- Y increases → south (down). Y decreases → north (up).
+**Hex grid: (X, Y) where higher Y = visually north.**
+- Y increases → north (up). Y decreases → south (down).
 - X increases → east. X decreases → west.
-- Moving from (9,24) to (9,26) is **south**, not north.
+- Moving from (9,24) to (9,26) is **north**, not south.
+- Engine check: `Map.GetAdjacentPlot(x, y, DirectionTypes.DIRECTION_NORTHEAST)` returns y+1.
 
 ## Game Start
 
@@ -295,7 +296,7 @@ Campus, Holy Site, Theater Square, Commercial Hub, Harbor and Industrial Zone al
 - `get_trade_routes` — see all active routes and idle traders
 - `get_trade_destinations(unit_id)` → available destinations
 - `unit_action(action='trade_route', target_x, target_y)` → start route
-- Domestic routes: food + production to new cities. International: gold.
+- Domestic routes: food + production go to the origin city (where the trader starts), so start the route in the city you want to feed. International: gold.
 - Capacity: 1 from Foreign Trade civic, +1 per city with a Market or Lighthouse (max +1 per city; the district alone gives none)
 - Idle routes are free yields going uncollected
 
