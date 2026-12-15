@@ -1,4 +1,4 @@
-"""World Congress domain — Lua builders and parsers."""
+"""World Congress domain: Lua builders and parsers."""
 
 from __future__ import annotations
 
@@ -176,11 +176,17 @@ if ress then
         if not inSession or res.IsNew == false or res.IsNew == 0 then
             isPassed = "1"
             winner = res.Winner or -1
+            -- Winner isn't the option index; ChosenOption is the winning effect's text key
+            if gRes and res.ChosenOption then
+                if res.ChosenOption == gRes.Effect1Description then winner = 0
+                elseif res.ChosenOption == gRes.Effect2Description then winner = 1 end
+            end
             if res.ChosenThing then
                 if res.TargetType == "PlayerType" then
                     local pid = tonumber(res.ChosenThing)
-                    if pid and PlayerConfigurations[pid] and pDiplo:HasMet(pid) then
+                    if pid and PlayerConfigurations[pid] and (pid == me or pDiplo:HasMet(pid)) then
                         chosen = Locale.Lookup(PlayerConfigurations[pid]:GetCivilizationShortDescription())
+                        if pid == me then chosen = chosen .. " (you)" end
                     else
                         chosen = "Unmet Player"
                     end
@@ -200,8 +206,9 @@ if ress then
                     -- PlayerType: targets are player IDs (numbers)
                     local pid = tonumber(tgt)
                     tId = tostring(pid or (ti - 1))
-                    if pid and PlayerConfigurations[pid] and pDiplo:HasMet(pid) then
+                    if pid and PlayerConfigurations[pid] and (pid == me or pDiplo:HasMet(pid)) then
                         tName = Locale.Lookup(PlayerConfigurations[pid]:GetCivilizationShortDescription())
+                        if pid == me then tName = tName .. " (you)" end
                     else
                         tName = "Unmet Player"
                     end
@@ -340,6 +347,45 @@ def parse_world_congress_response(lines: list[str]) -> WorldCongressStatus:
                 )
             )
     return status
+
+
+def build_wc_rival_favor_query() -> str:
+    """Favor of each met, living major rival, for vote sizing (InGame context).
+
+    Its own query so build_world_congress_query's output stays as it was.
+    Prints ``WC_RIVAL|pid|name|favor`` per rival (not us, city-states or barbarians).
+    """
+    return f"""
+{_require_feature("world_congress")}
+local me = Game.GetLocalPlayer()
+local pDiplo = Players[me]:GetDiplomacy()
+for pid = 0, 62 do
+    pcall(function()
+        local p = Players[pid]
+        if pid ~= me and p and p:IsMajor() and p:IsAlive() and pDiplo:HasMet(pid) then
+            local rName = Locale.Lookup(PlayerConfigurations[pid]:GetCivilizationShortDescription())
+            print("WC_RIVAL|" .. pid .. "|" .. (tostring(rName):gsub("[|~\\r\\n]", " ")) .. "|" .. tostring(p:GetFavor()))
+        end
+    end)
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_wc_rival_favor(lines: list[str]) -> list[tuple[str, int]]:
+    """Parse WC_RIVAL lines into (civ name, favor) pairs. Malformed rows are skipped."""
+    rivals: list[tuple[str, int]] = []
+    for line in lines:
+        parts = line.split("|")
+        if not line.startswith("WC_RIVAL|") or len(parts) != 4 or not parts[2]:
+            continue
+        try:
+            int(parts[1])
+            favor = int(parts[3])
+        except ValueError:
+            continue
+        rivals.append((parts[2], favor))
+    return rivals
 
 
 def build_congress_vote(
@@ -620,8 +666,14 @@ def parse_special_session_state(lines: list[str]) -> dict | None:
 # Defines global __civmcp_wc_cast(prefs, resume): votes on every resolution
 # from prefs (or the default spread), submits like WorldCongressPopup OnAccept,
 # and records the vote turn. resume=true also sends ACTION_ENDTURN, which
-# OnAccept uses to move the congress turn segment on. Returns votes cast and
-# favor spent.
+# OnAccept uses to move the congress turn segment on.
+# Returns cast, spent, held, info. When prefs were given but match no resolution
+# (held "nomatch"), or a matched pref names a target that is not on its
+# resolution (held "badtarget", info = list of "hash|value"), nothing is voted or
+# submitted and the handler stays registered, so the session stays open for the
+# agent to vote on the real agenda.
+# pref.t: a player id for PlayerType resolutions; otherwise the 0-based index
+# shown by get_world_congress, or the raw target value (e.g. LOC_YIELD_GOLD_NAME).
 _WC_CAST_LUA = """
 function __civmcp_wc_cast(prefs, resume)
     local me = Game.GetLocalPlayer()
@@ -632,6 +684,43 @@ function __civmcp_wc_cast(prefs, resume)
     local ress = wc:GetResolutions(me)
     local cast, spent = 0, 0
     local nRes = ress and #ress or 0
+
+    -- Pass 1: resolve every pref's target before anything is sent
+    local targetIdx = {}
+    local matched, bad = 0, {}
+    for ri = 1, nRes do
+        local res = ress[ri]
+        local pref = prefs and prefs[tostring(res.Type)]
+        local idx = 0
+        if pref then
+            matched = matched + 1
+            local pt = res.PossibleTargets
+            if pref.t ~= nil and pt and #pt > 0 then
+                idx = nil
+                local want = pref.t
+                if res.TargetType == "PlayerType" then
+                    for ti, tgt in ipairs(pt) do
+                        if tonumber(tgt) == tonumber(want) then idx = ti - 1 end
+                    end
+                else
+                    if type(want) == "number" and want >= 0 and want < #pt and want == math.floor(want) then
+                        idx = want
+                    else
+                        for ti, tgt in ipairs(pt) do
+                            if tostring(tgt) == tostring(want) then idx = ti - 1 end
+                        end
+                    end
+                end
+                if idx == nil then
+                    bad[#bad + 1] = tostring(res.Type) .. "|" .. tostring(want):gsub("[|~\\r\\n]", " ")
+                end
+            end
+        end
+        targetIdx[ri] = idx
+    end
+    if prefs and matched == 0 then return 0, 0, "nomatch", {} end
+    if #bad > 0 then return 0, 0, "badtarget", bad end
+
     for ri = 1, nRes do
         local res = ress[ri]
         local rHash = res.Type
@@ -639,20 +728,6 @@ function __civmcp_wc_cast(prefs, resume)
         local option = pref and pref.o or 1
         -- Resolutions the agent gave no preference for get the free vote only
         local maxWanted = pref and pref.v or 1
-
-        -- Resolve target: pref.t is a player ID (for PlayerType) or raw value
-        -- Find the matching 0-based index in PossibleTargets
-        local targetIdx = 0
-        if pref and pref.t and res.PossibleTargets then
-            local isPlayerType = (res.TargetType == "PlayerType")
-            for ti, tgt in ipairs(res.PossibleTargets) do
-                if isPlayerType then
-                    if tonumber(tgt) == pref.t then targetIdx = ti - 1 end
-                else
-                    if tostring(tgt) == tostring(pref.t) then targetIdx = ti - 1 end
-                end
-            end
-        end
 
         local votesForThis = 1
         local costForThis = 0
@@ -686,7 +761,7 @@ function __civmcp_wc_cast(prefs, resume)
         kParams[PlayerOperations.PARAM_RESOLUTION_TYPE] = rHash
         kParams[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES] = votesForThis
         kParams[PlayerOperations.PARAM_RESOLUTION_OPTION] = option
-        kParams[PlayerOperations.PARAM_RESOLUTION_SELECTION] = targetIdx
+        kParams[PlayerOperations.PARAM_RESOLUTION_SELECTION] = targetIdx[ri]
         UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE, kParams)
         cast = cast + 1
     end
@@ -699,12 +774,12 @@ function __civmcp_wc_cast(prefs, resume)
     __civmcp_wc_votes = nil
     pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
     __civmcp_wc_handler = nil
-    return cast, spent
+    return cast, spent, nil, {}
 end
 """
 
 
-def build_cast_wc_votes_now() -> str:
+def build_cast_wc_votes_now(allow_recast: bool = False) -> str:
     """Cast the queued votes now if a World Congress session is in progress (InGame).
 
     The registered Events.WorldCongressStage1 handler only fires when the
@@ -713,15 +788,21 @@ def build_cast_wc_votes_now() -> str:
     congress without our votes. This casts the votes queued by
     build_register_wc_voter directly and resumes like OnAccept.
 
+    allow_recast: an explicit new queue_wc_votes call may vote again when we
+    already voted this turn but the game is still in the first session stage
+    (the earlier submit did not resolve it). end_turn never re-casts.
+
     Prints one of: ``OK:WC_VOTES_CAST|resolutions|favor_spent``,
     ``WC_ALREADY_VOTED``, ``WC_NO_VOTER``, ``WC_NOT_IN_PROGRESS``,
-    ``WC_SPECIAL_SESSION`` (stage 2, proposals; not handled here).
+    ``WC_SPECIAL_SESSION`` (stage 2, proposals; not handled here),
+    ``WC_NO_MATCH`` (queued hashes match nothing on the agenda; nothing cast), or
+    ``WC_BAD_TARGET|hash|value`` lines (a target is not on its resolution; nothing cast).
     """
+    recast = "true" if allow_recast else "false"
     return f"""
 {_require_feature("world_congress")}
 local wc = Game.GetWorldCongress()
 if not wc then print("WC_NOT_IN_PROGRESS") print("{SENTINEL}") return end
-if __civmcp_wc_voted_turn == Game.GetCurrentGameTurn() then print("WC_ALREADY_VOTED") print("{SENTINEL}") return end
 local stage = nil
 local segKnown = pcall(function()
     local seg = Game.GetCurrentTurnSegment()
@@ -729,13 +810,59 @@ local segKnown = pcall(function()
     elseif seg == DB.MakeHash("TURNSEG_WORLDCONGRESS_2") then stage = 2 end
 end)
 if not segKnown and wc:IsInSession() then stage = 1 end
+if __civmcp_wc_voted_turn == Game.GetCurrentGameTurn() and not ({recast} and stage == 1) then
+    print("WC_ALREADY_VOTED") print("{SENTINEL}") return
+end
 if stage == 2 then print("WC_SPECIAL_SESSION") print("{SENTINEL}") return end
 if stage ~= 1 then print("WC_NOT_IN_PROGRESS") print("{SENTINEL}") return end
 if __civmcp_wc_handler == nil or type(__civmcp_wc_cast) ~= "function" then
     print("WC_NO_VOTER") print("{SENTINEL}") return
 end
-local cast, spent = __civmcp_wc_cast(__civmcp_wc_votes, true)
-print("OK:WC_VOTES_CAST|" .. cast .. "|" .. spent)
+local cast, spent, held, info = __civmcp_wc_cast(__civmcp_wc_votes, true)
+if held == "nomatch" then
+    print("WC_NO_MATCH")
+elseif held == "badtarget" then
+    for _, b in ipairs(info) do print("WC_BAD_TARGET|" .. b) end
+else
+    print("OK:WC_VOTES_CAST|" .. cast .. "|" .. spent)
+end
+print("{SENTINEL}")
+"""
+
+
+def build_wc_session_probe() -> str:
+    """Our vote state in a regular session (InGame).
+
+    Prints ``WC_SESSION_STATE|in_stage1|voted``, each 1 or 0.
+    """
+    return f"""
+local stage1 = false
+pcall(function() stage1 = Game.GetCurrentTurnSegment() == DB.MakeHash("TURNSEG_WORLDCONGRESS_1") end)
+local voted = __civmcp_wc_voted_turn == Game.GetCurrentGameTurn()
+print("WC_SESSION_STATE|" .. (stage1 and "1" or "0") .. "|" .. (voted and "1" or "0"))
+print("{SENTINEL}")
+"""
+
+
+def build_wc_resume() -> str:
+    """Send ACTION_ENDTURN to move a voted session on, as the popup's OnAccept does."""
+    return f"""
+UI.RequestAction(ActionTypes.ACTION_ENDTURN)
+print("OK:WC_RESUMED")
+print("{SENTINEL}")
+"""
+
+
+def build_wc_stage1_probe() -> str:
+    """Is the turn segment the regular World Congress session? (GameCore-safe).
+
+    Prints ``WC_STAGE1|1``, ``WC_STAGE1|0`` or ``WC_STAGE1|unknown``.
+    """
+    return f"""
+local ok, s1 = pcall(function()
+    return Game.GetCurrentTurnSegment() == DB.MakeHash("TURNSEG_WORLDCONGRESS_1")
+end)
+print("WC_STAGE1|" .. (not ok and "unknown" or s1 and "1" or "0"))
 print("{SENTINEL}")
 """
 
@@ -750,15 +877,18 @@ def build_register_wc_voter(votes: list[dict] | None = None) -> str:
         votes: Optional list of agent preferences, each dict with keys:
             hash (int): resolution type hash
             option (int): 1 for A, 2 for B
-            target (int or str) - player ID for PlayerType resolutions, or raw
-                           value (number or identifier string) for non-player
-                           targets. The handler resolves this
-                           to the correct 0-based index at runtime.
+            target (int or str) - player ID for PlayerType resolutions; for
+                           other resolutions the 0-based index shown by
+                           get_world_congress, or the raw value (identifier
+                           string such as LOC_YIELD_GOLD_NAME). Omitted: the
+                           first target. A target that matches nothing is
+                           refused (nothing is cast).
             votes (int): max votes to allocate
             If None, handler uses default strategy: spread favor evenly,
             option A, target 0.
     """
     # Build the Lua table literal for agent vote preferences
+    hashes: list[int] = []
     if votes:
         entries = []
         if not isinstance(votes, list):
@@ -770,15 +900,51 @@ def build_register_wc_voter(votes: list[dict] | None = None) -> str:
             # checked their types, so coerce before they reach Lua.
             h = lua_int(v.get("hash", v.get("resolution_hash", 0)), "hash")
             o = lua_int(v.get("option", 1), "option")
-            t = _wc_target_literal(v.get("target", v.get("target_index", 0)))
+            # No target given: keep nil so the first target is the default
+            raw_t = v.get("target", v.get("target_index"))
+            t = "nil" if raw_t is None else _wc_target_literal(raw_t)
             n = lua_int(v.get("votes", v.get("num_votes", 5)), "votes")
+            hashes.append(h)
             entries.append(f'["{h}"] = {{o={o}, t={t}, v={n}}}')
         prefs_lua = "{" + ", ".join(entries) + "}"
     else:
         prefs_lua = "nil"
+    wanted_lua = "{" + ", ".join(f'"{h}"' for h in hashes) + "}"
 
     return f"""
 {_require_feature("world_congress")}
+-- Last session's rows (IsNew false): refused during a session, warned before one
+-- (the gate needs a handler before the session opens, and only those rows exist then)
+local me = Game.GetLocalPlayer()
+local wc = Game.GetWorldCongress()
+local inSession = (wc ~= nil and wc:IsInSession()) or false
+pcall(function()
+    local seg = Game.GetCurrentTurnSegment()
+    if seg == DB.MakeHash("TURNSEG_WORLDCONGRESS_1") or seg == DB.MakeHash("TURNSEG_WORLDCONGRESS_2") then inSession = true end
+end)
+local resByHash = {{}}
+for _, res in ipairs((wc and wc:GetResolutions(me)) or {{}}) do
+    resByHash[tostring(res.Type)] = res
+end
+local refusedAny = false
+for _, hk in ipairs({wanted_lua}) do
+    local res = resByHash[hk]
+    if res == nil then
+        print("WC_UNMATCHED|" .. hk)
+    elseif res.IsNew == false or res.IsNew == 0 then
+        local rName = "Unknown"
+        pcall(function()
+            for row in GameInfo.Resolutions() do
+                if row.Hash == res.Type then rName = Locale.Lookup(row.Name) end
+            end
+        end)
+        local tag = inSession and "WC_REFUSED|" or "WC_STALE|"
+        print(tag .. hk .. "|" .. (tostring(rName):gsub("[|~\\r\\n]", " ")))
+        if inSession then refusedAny = true end
+    end
+end
+if refusedAny then print("{SENTINEL}") return end
+
 -- Clean up any stale handler
 if __civmcp_wc_handler then
     pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
@@ -799,3 +965,24 @@ Events.WorldCongressStage1.Add(handler)
 print("OK:WC_VOTER_REGISTERED")
 print("{SENTINEL}")
 """
+
+
+def parse_wc_vote_check(
+    lines: list[str],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+    """Split the register chunk's guard lines into (refused, stale, unmatched).
+
+    refused and stale are (hash, name) pairs of last session's rows (IsNew false).
+    refused: during a session, so nothing was registered. stale: before one,
+    registered with a warning. unmatched: hashes on no current resolution.
+    """
+    refused: list[tuple[str, str]] = []
+    stale: list[tuple[str, str]] = []
+    unmatched: list[str] = []
+    for line in lines:
+        parts = line.split("|", 2)
+        if line.startswith(("WC_REFUSED|", "WC_STALE|")) and len(parts) == 3:
+            (refused if parts[0] == "WC_REFUSED" else stale).append((parts[1], parts[2]))
+        elif line.startswith("WC_UNMATCHED|") and len(parts) == 2:
+            unmatched.append(parts[1])
+    return refused, stale, unmatched

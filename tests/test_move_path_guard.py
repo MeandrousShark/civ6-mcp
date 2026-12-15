@@ -110,3 +110,10 @@ def test_blocked_move_result_names_the_reason_and_keeps_moves() -> None:
         "Error: BLOCKED|No path to (6,4) this turn. No order was given. "
         "Reason: impassable mountain. Unit keeps its moves."
     )
+
+
+def test_stacking_guard_compares_formation_class():
+    # Support units (siege towers, rams) stack with land combat and civilians.
+    lua = lq.build_move_unit(0, 5, 5)
+    assert "otherInfo.FormationClass == myClass" in lua
+    assert "FORMATION_CLASS_CIVILIAN" not in lua.split("STACKING_CONFLICT")[0].split("Pre-check")[-1]

@@ -629,6 +629,7 @@ async def _logged(
                 gs.disarm_diplomacy_watch()
                 restart_result = await game_launcher.restart_and_load(save)
                 gs.disarm_diplomacy_watch()
+                gs.forget_turn_state()
                 log.info("CONNECTION RECOVERY: %s", restart_result)
                 for rc_attempt in range(30):
                     try:
@@ -1797,6 +1798,7 @@ async def unit_action(
     target_y: Optional[int] = None,
     improvement: Optional[str] = None,
     target_unit_id: Optional[int] = None,
+    allow_last: bool = False,
 ) -> str:
     """Issue a command to a unit.
 
@@ -1806,6 +1808,7 @@ async def unit_action(
         target_x: Target X coordinate (required for move/attack/trade_route/teleport)
         target_y: Target Y coordinate (required for move/attack/trade_route/teleport)
         target_unit_id: Partner unit id for form_corps/form_army (instead of target_x/target_y)
+        allow_last: spread_religion only. An Apostle with 1 charge left keeps it (combat needs it) unless True.
         improvement: Improvement type for builders (required for improve), e.g.
             IMPROVEMENT_FARM, IMPROVEMENT_MINE, IMPROVEMENT_QUARRY,
             IMPROVEMENT_PLANTATION, IMPROVEMENT_CAMP, IMPROVEMENT_PASTURE,
@@ -1845,6 +1848,8 @@ async def unit_action(
         params["improvement"] = improvement
     if target_unit_id is not None:
         params["target_unit_id"] = target_unit_id
+    if allow_last:
+        params["allow_last"] = True
 
     async def _run():
         match action.lower():
@@ -1893,7 +1898,7 @@ async def unit_action(
             case "project_production" | "sacrifice_charges":
                 return await gs.project_production(unit_index)
             case "spread_religion":
-                return await gs.spread_religion(unit_index)
+                return await gs.spread_religion(unit_index, allow_last)
             case "teleport":
                 if target_x is None or target_y is None:
                     return "Error: teleport requires target_x and target_y of the destination city"
@@ -1922,23 +1927,28 @@ async def unit_action(
 
 
 @mcp.tool()
-async def skip_remaining_units(ctx: Context, exclude_ids: str = "") -> str:
+async def skip_remaining_units(
+    ctx: Context, exclude_ids: str = "", allow_new: bool = False
+) -> str:
     """Skip all units that still have moves remaining.
 
     Useful after diplomacy encounters invalidate all standing orders.
     Uses GameCore FinishMoves on each unit: fast, reliable, no async issues.
+    Refused while a military unit built since the last end_turn still has
+    moves and is neither excluded nor allowed, so it isn't skipped in place.
 
     Args:
         exclude_ids: Comma-separated unit ids to leave alone (e.g. "12,40"),
             for units you are still moving yourself. They keep their moves
             and still block end_turn until you act on them.
+        allow_new: Skip new military units too, without the refusal above.
     """
     gs = _get_game(ctx)
     return await _logged(
         ctx,
         "skip_remaining_units",
-        {"exclude_ids": exclude_ids},
-        lambda: gs.skip_remaining_units(exclude_ids),
+        {"exclude_ids": exclude_ids, "allow_new": allow_new},
+        lambda: gs.skip_remaining_units(exclude_ids, allow_new),
     )
 
 
@@ -2324,6 +2334,7 @@ async def end_turn(
                     gs._pending_end_turn = False
                     gs._pending_end_turn_from = None
                     gs._end_turn_blocked = False
+                    gs.forget_turn_state()
 
                     # Step 4: Extra wait to give AI more processing time
                     if extra_wait > 0:
@@ -2931,10 +2942,12 @@ async def queue_wc_votes(ctx: Context, votes: str) -> str:
             '[{"hash": -513644209, "option": 1, "target": 2, "votes": 5}]'
             hash = resolution type hash (from get_world_congress)
             option = 1 for A, 2 for B
-            target = player ID for PlayerType resolutions (from get_world_congress
-                     target list, e.g. [target=2] Portugal), or target value for
-                     non-player resolutions. The handler resolves to the correct
-                     0-based index at runtime.
+            target = the [target=N] number get_world_congress lists for the
+                     resolution: a player ID for PlayerType resolutions (e.g.
+                     [target=2] Portugal), a 0-based index for the rest (e.g.
+                     [target=1] Gold). A raw value such as LOC_YIELD_GOLD_NAME
+                     also works. A target that matches nothing is refused and
+                     nothing is cast.
             votes = max votes to allocate (will use as many as favor allows)
 
     Call this BEFORE end_turn when get_world_congress shows 0 turns until next
@@ -3265,6 +3278,7 @@ async def load_save_from_menu(ctx: Context, save_name: str | None = None) -> str
     _get_game(ctx).disarm_diplomacy_watch()
     result = await game_launcher.load_save_from_menu(save_name)
     _get_game(ctx).disarm_diplomacy_watch()
+    _get_game(ctx).forget_turn_state()
     return result
 
 
@@ -3291,6 +3305,7 @@ async def restart_and_load(ctx: Context, save_name: str | None = None) -> str:
 
     result = await game_launcher.restart_and_load(save_name)
     gs.disarm_diplomacy_watch()
+    gs.forget_turn_state()
 
     # Reconnect and verify correct game loaded
     conn = gs.conn
@@ -3316,6 +3331,7 @@ async def restart_and_load(ctx: Context, save_name: str | None = None) -> str:
                 gs.disarm_diplomacy_watch()
                 result2 = await game_launcher.restart_and_load(save_name)
                 gs.disarm_diplomacy_watch()
+                gs.forget_turn_state()
                 for attempt in range(30):
                     try:
                         await conn.reconnect()

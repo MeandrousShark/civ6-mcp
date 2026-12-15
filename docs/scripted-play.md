@@ -124,7 +124,7 @@ Active only inside `civ run` (and `civ orders`):
 
 ## Snapshot and tripwires
 
-`civ snapshot` makes about 15 Lua round-trips (one more for fuel stock when a city is unpowered). Distances come from the game's
+`civ snapshot` makes about 18 Lua round-trips (one more for fuel stock when a city is unpowered). Distances come from the game's
 `Map.GetPlotDistance`, not Python math, since the map is an offset hex grid.
 The same call reads the map size and east-west wrap into `report["map"]`, which
 the Python fallback distance checks use.
@@ -140,8 +140,21 @@ the Python fallback distance checks use.
   with fuel stock; flags a Terrestrial Laser that won't add light years),
   `AMENITY_SHORT` (3+ cities below amenity need), `SPY_SLOT_OPEN` and
   `SOCIETY_DISCOVERED` (Secret Societies mode: a society was discovered; join
-  by appointing its governor, permanent and one only).
+  by appointing its governor, permanent and one only), `ERA_DARK_RISK` (era
+  score below the Dark Age threshold, any turn, with cheap moments listed),
+  `CAVALRY_EXPOSED` (our cavalry within 2 tiles of a hostile anti-cavalry
+  unit), `GOODY_HUT` (a revealed hut within 4 tiles of one of our land units).
+  Two compare against the stored pre-`end_turn` snapshot: `NEW_UNIT` (our
+  military units that weren't there last turn: give them orders before
+  skipping) and `IDLE_BUILDER` (builders that ended last turn on the tile and
+  with the charges they started it with; it needs a snapshot taken earlier in
+  that turn, so it stays quiet after a daemon restart).
   Printed first.
+- **Huts and pins:** the report lists revealed goody huts within 8 tiles of
+  our units (nearest unit and nearest scout) and the user's map pins.
+- **Script helpers:** `idle_builders(report)` (builders with charges and moves
+  left) and `cavalry_exposed(report)` in `civ_mcp.scripting.helpers`, for
+  end-of-turn checks.
 - **Nuclear strikes:** only fallout on plots we have revealed is read. A tile
   is new when its fallout turns went up since the stored snapshot and we could
   see it then (or it was just revealed at a full WMD fallout duration). New

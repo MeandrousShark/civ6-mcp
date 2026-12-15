@@ -6,7 +6,7 @@
   "EXPLORE|8|8",
   "REL|1|Egypt|Catholicism",
   "RELSLOTS|1|2",
-  "ERA|Medieval Era|12|10|20|1",
+  "ERA|Medieval Era|12|10|20|1|0|0",
   "MAXTURNS|500",
   "DIFFICULTY|Unknown",
   "UNITBREAKDOWN|Warrior:1|1",

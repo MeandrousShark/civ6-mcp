@@ -33,15 +33,35 @@ from civ_mcp.lua.cities import (
 from civ_mcp.lua.diplomacy import build_nuke_watch_query, parse_nuke_watch
 from civ_mcp.lua.espionage import build_spy_capacity_query, parse_spy_capacity
 from civ_mcp.lua.governance import build_society_query, parse_society_lines
-from civ_mcp.lua.map import build_stockpile_query, parse_stockpile_response
+from civ_mcp.lua.map import (
+    build_huts_query,
+    build_pins_query,
+    build_stockpile_query,
+    parse_huts,
+    parse_pins,
+    parse_stockpile_response,
+)
+from civ_mcp.lua.units import build_unit_class_query, parse_unit_classes
 from civ_mcp.lua.victory import SPACE_PROJECT_LABELS
 from civ_mcp.nukes import banner_lines, classify, event_line, valid, wmd_war_line
+from civ_mcp.scripting.helpers import BUILDER_TYPES
 from civ_mcp.space_race import fetch_space_race
 
 log = logging.getLogger(__name__)
 
-# Warn about a Dark Age when the era ends within this many turns.
+# Warn about a Dark Age when the era can end within this many turns.
 ERA_DARK_WARN_TURNS = 10
+
+# Cheap era score moments, appended to the ERA_DARK_RISK wire.
+ERA_MOMENTS = (
+    "clear a barb camp +2/+3, first suzerain +2, high-adjacency district +3, "
+    "unique district +4, wonder +4, meet a civ +1"
+)
+
+# Our cavalry this close (hex distance) to a hostile anti-cavalry unit is exposed.
+CAVALRY_DIST = 2
+# A goody hut this close to one of our land units is a tripwire.
+HUT_WIRE_DIST = 4
 
 # A hostile unit this close (hex distance) to one of our cities is a tripwire.
 ENEMY_NEAR_CITY_DIST = 4
@@ -305,6 +325,26 @@ async def capture(gs: Any) -> dict:
     except Exception as e:
         errors.append(f"societies: {e}")
 
+    unit_classes: dict[str, list[str]] = {"cavalry": [], "anti_cavalry": [], "builder": []}
+    try:
+        unit_classes = parse_unit_classes(await gs.conn.execute_write(build_unit_class_query()))
+        if not any(unit_classes.values()):
+            errors.append("unit_classes: no rows (cavalry and builder checks use fallbacks)")
+    except Exception as e:
+        errors.append(f"unit_classes: {e}")
+
+    huts: list[dict] = []
+    try:
+        huts = parse_huts(await gs.conn.execute_write(build_huts_query()))
+    except Exception as e:
+        errors.append(f"huts: {e}")
+
+    pins: list[dict] = []
+    try:
+        pins = parse_pins(await gs.conn.execute_write(build_pins_query()))
+    except Exception as e:
+        errors.append(f"pins: {e}")
+
     ov_d = _jsonable(ov)
     ov_d.pop("rankings", None)
     unit_rows = []
@@ -313,6 +353,13 @@ async def capture(gs: Any) -> dict:
         d.pop("targets", None)
         d.pop("valid_improvements", None)
         unit_rows.append(d)
+
+    builder_types = set(BUILDER_TYPES) | set(unit_classes["builder"])
+    builders = [
+        {k: d.get(k) for k in ("unit_id", "unit_type", "x", "y", "build_charges")}
+        for d in unit_rows
+        if d.get("unit_type") in builder_types and (d.get("build_charges") or 0) > 0
+    ]
 
     return {
         "game_id": game_id,
@@ -333,8 +380,28 @@ async def capture(gs: Any) -> dict:
         "nukes": nukes,
         "spies": spies,
         "societies": societies,
+        "unit_classes": unit_classes,
+        "huts": huts,
+        "pins": pins,
+        "turn_start": _turn_start(gs, ov.turn, builders),
         "errors": errors,
     }
+
+
+def _turn_start(gs: Any, turn: int, builders: list[dict]) -> dict | None:
+    """Builders as of the first capture of this turn (held on gs).
+
+    Returns None when this capture is itself the first of the turn (for
+    example after a daemon restart), so no baseline is ever faked.
+    """
+    held = getattr(gs, "_snapshot_turn_start", None)
+    if isinstance(held, dict) and held.get("turn") == turn:
+        return held
+    try:
+        gs._snapshot_turn_start = {"turn": turn, "builders": builders}
+    except AttributeError:
+        pass
+    return None
 
 
 def keep_nuke_baseline(snap: dict, old: dict | None) -> dict:
@@ -449,6 +516,8 @@ def _compact_overview(ov: dict) -> dict:
         "era_dark": ov.get("era_dark_threshold"),
         "era_golden": ov.get("era_golden_threshold"),
         "era_turns_left": ov.get("era_turns_left"),
+        "era_min_turns_left": ov.get("era_min_turns_left"),
+        "era_max_turns_left": ov.get("era_max_turns_left"),
         "score": ov.get("score"),
         "num_cities": ov.get("num_cities"),
         "num_units": ov.get("num_units"),
@@ -788,19 +857,33 @@ def _tripwires(cur: dict, diff: list[dict], civs: dict[Any, dict]) -> list[dict]
     ov = cur.get("overview") or {}
     score, dark = ov.get("era_score"), ov.get("era_dark_threshold")
     left = ov.get("era_turns_left")
+    lo, hi = ov.get("era_min_turns_left"), ov.get("era_max_turns_left")
+    countdown = left if isinstance(left, int) and left > 0 else None
+    lo = lo if isinstance(lo, int) else None
+    hi = hi if isinstance(hi, int) else None
+    soon = (countdown is not None and countdown <= ERA_DARK_WARN_TURNS) or (
+        lo is not None and lo <= ERA_DARK_WARN_TURNS
+    )
     if (
         isinstance(score, (int, float))
         and isinstance(dark, (int, float))
-        and isinstance(left, int)
         and dark > 0
         and score < dark
-        and 0 < left <= ERA_DARK_WARN_TURNS
+        and soon
     ):
+        if countdown is not None:
+            ends = f", era ends in {countdown} turn{'s' if countdown != 1 else ''}"
+        elif hi is None:
+            ends = f", era ends in {lo}+ turns"
+        elif lo == hi:
+            ends = f", era ends in {lo} turn{'s' if lo != 1 else ''}"
+        else:
+            ends = f", era ends in {lo}-{hi} turns"
         wires.append(
             {
                 "kind": "ERA_DARK_RISK",
                 "msg": f"{score} era score, {dark - score} short of {dark} "
-                f"(avoid Dark Age), era ends in {left} turn{'s' if left != 1 else ''}",
+                f"(avoid Dark Age){ends}. Cheap moments: {ERA_MOMENTS}",
                 "x": None,
                 "y": None,
             }
@@ -933,6 +1016,112 @@ def _tripwires(cur: dict, diff: list[dict], civs: dict[Any, dict]) -> list[dict]
                     "distance": d,
                 }
             )
+
+    classes = cur.get("unit_classes") or {}
+    cavalry, anti = set(classes.get("cavalry") or []), set(classes.get("anti_cavalry") or [])
+    for u in cur.get("units") or []:
+        if not (cavalry and anti) or u.get("unit_type") not in cavalry:
+            continue
+        near = [
+            (d, threats[k])
+            for k, d in (by_unit.get(u["unit_id"]) or {}).items()
+            if k in threats
+            and d <= CAVALRY_DIST
+            and threats[k].get("unit_type") in anti
+            and _is_hostile(threats[k], civs)
+        ]
+        if near:
+            near.sort(key=lambda p: p[0])
+            d, t = near[0]
+            wires.append(
+                {
+                    "kind": "CAVALRY_EXPOSED",
+                    "msg": f"{u.get('name')} {u.get('health')}/{u.get('max_health')}HP at "
+                    f"({u['x']},{u['y']}), {t.get('unit_type')} {d} away (anti-cavalry)",
+                    "x": u["x"],
+                    "y": u["y"],
+                    "unit_id": u["unit_id"],
+                    "distance": d,
+                    "threat_key": t.get("key"),
+                }
+            )
+
+    for h in cur.get("huts") or []:
+        if h["distance"] <= HUT_WIRE_DIST:
+            scout = (
+                f", scout {h['scout_type']} #{h['scout_id']} {h['scout_distance']} away"
+                if h.get("scout_id") is not None
+                else ""
+            )
+            wires.append(
+                {
+                    "kind": "GOODY_HUT",
+                    "msg": f"goody hut at ({h['x']},{h['y']}), {h['unit_type']} "
+                    f"#{h['unit_id']} {h['distance']} away{scout}",
+                    "x": h["x"],
+                    "y": h["y"],
+                    "unit_id": h["unit_id"],
+                    "distance": h["distance"],
+                }
+            )
+    return wires
+
+
+def _unit_ref(u: dict) -> dict:
+    return {k: u.get(k) for k in ("unit_id", "unit_type", "x", "y")}
+
+
+def _prev_wires(cur: dict, prev: dict) -> list[dict]:
+    """Tripwires that compare against the previous (pre end_turn) snapshot."""
+    wires: list[dict] = []
+    prev_units = {u["unit_id"]: u for u in prev.get("units") or []}
+
+    new = [u for u in cur.get("units") or [] if u["unit_id"] not in prev_units and _is_mil(u)]
+    if new:
+        shown = ", ".join(
+            f"{u.get('name')} #{u['unit_id']} ({u['x']},{u['y']})" for u in new[:8]
+        )
+        more = f" (+{len(new) - 8} more)" if len(new) > 8 else ""
+        wires.append(
+            {
+                "kind": "NEW_UNIT",
+                "msg": f"{len(new)} new military unit{'s' if len(new) != 1 else ''}: "
+                f"{shown}{more}; give marching orders before skipping units",
+                "x": new[0]["x"],
+                "y": new[0]["y"],
+                "units": [_unit_ref(u) for u in new],
+            }
+        )
+
+    # Start-of-turn builders vs end-of-turn: same tile and charges means no work done.
+    start = prev.get("turn_start")
+    if isinstance(start, dict) and start.get("turn") == prev.get("turn"):
+        idle = []
+        for b in start.get("builders") or []:
+            if b.get("unit_type") != "UNIT_BUILDER":
+                continue  # engineers spend moves on railroads without charges or tile changes
+            u = prev_units.get(b["unit_id"])
+            if (
+                u is not None
+                and (u["x"], u["y"]) == (b["x"], b["y"])
+                and (u.get("build_charges") or 0) == b["build_charges"]
+            ):
+                idle.append({**_unit_ref(u), "charges": b["build_charges"]})
+        if idle:
+            shown = ", ".join(
+                f"{b['unit_type']} #{b['unit_id']} ({b['x']},{b['y']}) ch{b['charges']}"
+                for b in idle[:8]
+            )
+            wires.append(
+                {
+                    "kind": "IDLE_BUILDER",
+                    "msg": f"{len(idle)} builder{'s' if len(idle) != 1 else ''} did nothing "
+                    f"last turn (same tile, same charges): {shown}",
+                    "x": idle[0]["x"],
+                    "y": idle[0]["y"],
+                    "units": idle,
+                }
+            )
     return wires
 
 
@@ -1044,6 +1233,8 @@ def build_report(
         events = end_turn[1]
 
     wires = _tripwires(cur, diff, civs)
+    if have_prev and prev is not None:
+        wires.extend(_prev_wires(cur, prev))
     if reported_societies is None:
         reported_societies = _aware_types(prev)
     wires.extend(_society_wires(cur, reported_societies))
@@ -1101,6 +1292,9 @@ def build_report(
         "fuel": cur.get("fuel") or {},
         "spies": cur.get("spies"),
         "societies": cur.get("societies"),
+        "unit_classes": cur.get("unit_classes") or {},
+        "huts": cur.get("huts") or [],
+        "pins": cur.get("pins") or [],
         "hot_zones": _hot_zones(cur, civs),
         "notifications": cur.get("notifications") or [],
         "errors": cur.get("errors") or [],
@@ -1132,6 +1326,16 @@ def _wc_note(wc: dict | None) -> str:
     return ""
 
 
+def _era_window(report: dict) -> str:
+    ov, turn = report.get("overview") or {}, report.get("turn")
+    lo, hi = ov.get("era_min_turns_left"), ov.get("era_max_turns_left")
+    if not (isinstance(turn, int) and isinstance(lo, int) and isinstance(hi, int)):
+        return ""
+    if lo == hi:
+        return f", ends T{turn + lo}"
+    return f", ends T{turn + lo}-T{turn + hi}"
+
+
 def render(report: dict) -> str:
     L: list[str] = []
     ov = report.get("overview") or {}
@@ -1153,7 +1357,7 @@ def render(report: dict) -> str:
     L.append(
         f"Research {ov.get('research')} | Civic {ov.get('civic')} | "
         f"{ov.get('era')} {ov.get('era_score')} "
-        f"(dark<{ov.get('era_dark')}, golden>={ov.get('era_golden')})"
+        f"(dark<{ov.get('era_dark')}, golden>={ov.get('era_golden')}{_era_window(report)})"
         + (
             f" | ends in {ov['era_turns_left']} turns"
             if (ov.get("era_turns_left") or 0) > 0
@@ -1255,6 +1459,29 @@ def render(report: dict) -> str:
                 for u in civ_units
             )
         )
+
+    huts = report.get("huts") or []
+    if huts:
+        parts = []
+        for h in huts[:10]:
+            scout = (
+                f", scout #{h['scout_id']} {h['scout_distance']}"
+                if h.get("scout_id") is not None
+                else ""
+            )
+            parts.append(
+                f"({h['x']},{h['y']}) {str(h['unit_type']).removeprefix('UNIT_')} "
+                f"#{h['unit_id']} {h['distance']}{scout}"
+            )
+        more = f" (+{len(huts) - 10} more)" if len(huts) > 10 else ""
+        L.append("Huts: " + "; ".join(parts) + more)
+    pins = report.get("pins") or []
+    if pins:
+        shown = "; ".join(
+            f"({p['x']},{p['y']}) {p.get('name') or p.get('icon')}" for p in pins[:12]
+        )
+        more = f" (+{len(pins) - 12} more)" if len(pins) > 12 else ""
+        L.append("Pins: " + shown + more)
 
     thr = report.get("threats") or []
     if thr:

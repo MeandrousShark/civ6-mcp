@@ -46,8 +46,8 @@ call. Otherwise script it.**
 - Hybrid war turn (the usual case): scripted approach, individual attacks with
   a fresh look between them, scripted cleanup.
 - Tripwires (`ENEMY_NEAR_CITY`, `NEW_WAR`, `CITY_LOST`, `CITY_DAMAGED`,
-  `WOUNDED_EXPOSED`, `LOYALTY_RISK`) flip their area to individual calls.
-  Scripts skip anything inside the snapshot's `hot_zones`.
+  `WOUNDED_EXPOSED`, `LOYALTY_RISK`, `CAVALRY_EXPOSED`) flip their area to
+  individual calls. Scripts skip anything inside the snapshot's `hot_zones`.
 - Empire-wide tripwires get handled before the routine script: `NUKE_USED`
   (printed first as a banner: stop and re-plan, check our cities and every
   civ's nuke stock), `REACTOR_ACCIDENT` (fallout next to a nuclear plant
@@ -56,7 +56,10 @@ call. Otherwise script it.**
   the Terrestrial Laser), `AMENITY_SHORT` (trade or build for amenities),
   `SPY_SLOT_OPEN` (build or buy a spy), `SOCIETY_DISCOVERED` (a secret society
   found: decide whether to join with `appoint_governor`; joining is permanent
-  and only one society ever).
+  and only one society ever), `IDLE_BUILDER` (give each one a job this turn),
+  `NEW_UNIT` (marching orders before any `skip_remaining_units`),
+  `ERA_DARK_RISK` (schedule the cheapest moments in the next 3-5 turns),
+  `GOODY_HUT` (send the nearest scout or spare unit).
 
 ## Writing scripts
 

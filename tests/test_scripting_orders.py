@@ -8,12 +8,13 @@ from civ_mcp.scripting.errors import Abort
 
 
 class FakeCiv:
-    def __init__(self, tool_results=None, tasks=None, builders=None, lua_lines=None):
+    def __init__(self, tool_results=None, tasks=None, builders=None, lua_lines=None, queries=None):
         self.calls: list[tuple[str, dict]] = []
         self.results = tool_results or {}
         self.tasks = tasks or []
         self.builders = builders or []
         self.lua_lines = lua_lines or []
+        self.queries = queries or {}
         self.lua_calls: list[str] = []
         self.aborted: list[dict] = []
 
@@ -24,6 +25,9 @@ class FakeCiv:
         if callable(res):
             res = res()
         return res
+
+    def q(self, method, **params):
+        return self.queries.get(method, [])
 
     def lua(self, code, context="gamecore", readonly=True):
         self.lua_calls.append(code)
@@ -294,6 +298,59 @@ def test_render_plan_and_digest(tmp_path):
     assert "Commit window OPEN: DECIDE NOW" in out
     assert "REVIEW DUE" in out
     assert "VICTORY" in out and "more lines" in out
+
+
+def _civ_row(pid, name, **kw):
+    row = {
+        "player_id": pid, "civ_name": name, "has_met": True, "is_at_war": False,
+        "diplomatic_state": "NEUTRAL", "has_delegation": False, "has_embassy": False,
+        "available_actions": [],
+    }
+    row.update(kw)
+    return row
+
+
+class DiploCiv(FakeCiv):
+    def identity(self):
+        return {"game_id": "rome_-5", "turn": 45}
+
+    def overview(self):
+        return {}
+
+
+def test_digest_diplomacy_block_lists_sends(tmp_path):
+    rows = [
+        _civ_row(3, "Egypt", available_actions=["DIPLOMATIC_DELEGATION", "DECLARE_FRIENDSHIP"]),
+        _civ_row(5, "Persia", diplomatic_state="FRIENDLY", available_actions=["RESIDENT_EMBASSY"]),
+        _civ_row(7, "Sumeria", has_delegation=True, diplomatic_state="DECLARED_FRIEND"),
+        _civ_row(8, "Gaul", is_at_war=True),
+        _civ_row(9, "Unmet", has_met=False),
+    ]
+    civ = DiploCiv(queries={"get_diplomacy": rows})
+    lines = orders.review_digest(civ, plan=_plan(tmp_path)).splitlines()
+    start = lines.index("Diplomacy:") + 1
+    block = lines[start : lines.index("-- Diplomacy --")]
+    assert "- send DIPLOMATIC_DELEGATION (25g) to Egypt (player 3)" in block
+    assert "- send RESIDENT_EMBASSY (50g) to Persia (player 5)" in block
+    assert "- send DECLARE_FRIENDSHIP to Persia (player 5), unless a war target" in block
+    assert not any("Sumeria" in ln or "Gaul" in ln or "Unmet" in ln for ln in block)
+    assert "Diplomacy: nothing pending" not in lines
+
+
+def test_digest_diplomacy_nothing_pending(tmp_path):
+    civ = DiploCiv(queries={"get_diplomacy": [_civ_row(3, "Egypt", has_embassy=True)]})
+    out = orders.review_digest(civ, plan=_plan(tmp_path))
+    assert "Diplomacy: nothing pending" in out.splitlines()
+
+
+def test_digest_diplomacy_failure_is_reported_not_fatal(tmp_path):
+    class Broken(DiploCiv):
+        def q(self, method, **params):
+            raise orders.helpers.Abort("daemon busy")
+
+    out = orders.review_digest(Broken(), plan=_plan(tmp_path))
+    assert "Diplomacy: unavailable (daemon busy)" in out
+    assert "-- Victory progress --" in out
 
 
 class BoomCiv(FakeCiv):

@@ -106,7 +106,7 @@ Hills cost 2 movement, forests/jungles cost 2, and they stack (forest-hills = 3+
 `get_pathing_estimate(unit_id, target_x, target_y)` estimates how many turns a unit needs to reach a destination, using the game's actual pathfinding. Use it before committing units to long marches.
 
 ### Builder Management
-Idle builders are wasted production. `get_builder_tasks` shows all tiles needing improvements across your empire, prioritized (URGENT > HIGH > NORMAL), with the nearest idle builder for each task. Antiquity sites and shipwrecks are listed apart as Archaeologist targets, not builder work. Call it once per turn during the builder phase, then dispatch builders top-down by priority.
+Idle builders are wasted production. `get_builder_tasks` shows all tiles needing improvements across your empire, prioritized (URGENT > HIGH > NORMAL; luxuries go first when 2+ cities are short of amenities), with the nearest idle builder for each task. Antiquity sites and shipwrecks are listed apart as Archaeologist targets, not builder work. Call it once per turn during the builder phase, then dispatch builders top-down by priority.
 
 Don't skip builders that are 3-4 tiles from a task — a few turns of walking is better than sitting idle forever. For long-distance dispatches, use `get_pathing_estimate` to verify the route. Map tiles now show movement cost (`[mv:2]`, `[mv:3]`) and road presence — route builders along roads when possible.
 
@@ -201,7 +201,7 @@ Mods can change these (e.g. a modded unique unit); `get_units` shows live stats.
 | `trade_route` | Start route | Traders; target_x/y of destination city |
 | `teleport` | Move idle trader | Traders only; target_x/y of city |
 | `activate` | Use Great Person | Must be on completed matching district |
-| `spread_religion` | Spread religion | Missionaries/Apostles |
+| `spread_religion` | Spread religion | Missionaries/Apostles; an Apostle's last charge is refused unless `allow_last=True` (it can still do theological combat) |
 | `project_production` | Royal Society dump | Alias `sacrifice_charges`. Builder on a district of a city building a project; spends all its charges, once per city per turn; reports progress and charges before/after |
 | `form_corps` / `form_army` | Merge a same-type unit into this one | `target_unit_id`, or `target_x`/`target_y` of the adjacent partner; a refusal gives the game's reasons and the legal partners |
 
@@ -223,7 +223,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 | Other unit tools | |
 |--------|--------|
-| `skip_remaining_units` | Skip all units with remaining moves (useful after diplomacy) |
+| `skip_remaining_units` | Skip all units with remaining moves (useful after diplomacy). Refuses while a military unit that's new since the last `end_turn` is awake with moves: order it, pass `exclude_ids`, or `allow_new=True` |
 | `upgrade_unit(unit_id)` | Upgrade to next type (requires tech + resources + gold) |
 
 ## End Turn Blockers
@@ -231,7 +231,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 `end_turn` resolves blockers before advancing. If it returns a blocker:
 - **Units**: unmoved units need orders (move / skip / fortify)
 - **Production**: city queue empty — set new production
-- **Research/Civic**: completed — choose next
+- **Research/Civic**: completed, choose next. `end_turn` also refuses while either slot is empty and something is available, even with no game blocker (a boosted item can finish and leave the slot idle)
 - **Governor**: point available — `get_governors` → `appoint_governor` / `assign_governor(governor_type, city_id)` / `promote_governor(governor_type, promotion_type)`
 - **Promotion**: unit has XP — `get_unit_promotions` → `promote_unit`
 - **Policy Slot**: empty: `get_policies` → `set_policies` (`get_policies` says if changes are free this turn, marks obsolete cards and `[GOV only: X]` cards, and lists unlocked cards that can't be slotted now; `set_policies` refuses obsolete cards)
@@ -317,11 +317,12 @@ WC fires synchronously inside `end_turn()` — register votes **before** calling
 
 **Voting flow:**
 1. `get_world_congress()` — when `turns_until_next = 0`, WC fires this turn
-2. Review resolutions (options A/B, target list, favor costs)
+2. Review resolutions (options A/B, target list, favor costs). The vote-window view also lists each rival's favor, the most votes it can afford and the votes needed to beat any one rival
 3. `queue_wc_votes(votes='[{"hash": H, "option": 1, "target": 0, "votes": N}]')`
 4. `end_turn()` — handler fires, votes deploy, turn advances
 
 - **Special sessions (emergencies):** `end_turn` stops with "Turn paused: ... SPECIAL SESSION" and the agenda; `get_world_congress` lists each proposal (sender/target ids, allowed vote directions, a WAR warning on hostile emergencies, last session's results marked as not votable). Vote with `vote_special_session(votes='[{"sender": S, "target": T, "votes": N}]', confirm_war=False, submit=True)`: N is signed (+ up/YES, - down/NO), like the game's popup it needs a vote on every eligible proposal (use `[]` only when none is eligible); an up vote on a hostile emergency, or one whose terms can't be confirmed (YES = you join and go to war with the target), is refused unless `confirm_war=True`. It submits, resumes the congress and reports favor spent; then call `end_turn()` again. `queue_wc_votes` does not cover these.
+- Before a session opens, the listed resolutions are last session's (`IsNew=false`): `queue_wc_votes` accepts them with a warning, since the vote only counts if the same resolution comes up again. Once the session is open it refuses `IsNew=false` hashes and casts the votes at once
 - `hash`: from `get_world_congress`; `option`: 1=A / 2=B; `target`: player_id resolved to list index at runtime; `votes`: max to spend
 - 1 free vote per resolution (costs nothing — worth casting)
 - Extra votes cost escalating favor; `get_world_congress` shows the actual costs

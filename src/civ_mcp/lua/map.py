@@ -1296,6 +1296,113 @@ def parse_stockpile_response(lines: list[str]) -> list[ResourceStockpile]:
     return stockpiles
 
 
+# Goody huts further than this from every land unit are not reported.
+HUT_MAX_DIST = 8
+
+
+def build_huts_query() -> str:
+    """InGame: revealed goody huts near our land units.
+
+    Prints ``HUT|x|y|near_id|near_type|near_dist|scout_id|scout_type|scout_dist``
+    for each revealed IMPROVEMENT_GOODY_HUT plot within HUT_MAX_DIST of one of
+    our land units. near_* is the closest land unit; scout_* is the closest
+    recon unit (empty fields when none is in range).
+    """
+    return """
+local me = Game.GetLocalPlayer()
+local vis = PlayersVisibility[me]
+local hut = GameInfo.Improvements["IMPROVEMENT_GOODY_HUT"]
+local mine = {}
+for _, u in Players[me]:GetUnits():Members() do
+    local ux, uy = u:GetX(), u:GetY()
+    if ux ~= -9999 then
+        local e = GameInfo.Units[u:GetType()]
+        if e and e.Domain == "DOMAIN_LAND" then
+            mine[#mine + 1] = {u:GetID(), e.UnitType, ux, uy, e.PromotionClass == "PROMOTION_CLASS_RECON"}
+        end
+    end
+end
+if hut ~= nil and #mine > 0 then
+    for idx = 0, Map.GetPlotCount() - 1 do
+        if vis:IsRevealed(idx) then
+            local plot = Map.GetPlotByIndex(idx)
+            if plot:GetImprovementType() == hut.Index then
+                local hx, hy = plot:GetX(), plot:GetY()
+                local near, scout, nd, sd = nil, nil, 999, 999
+                for _, m in ipairs(mine) do
+                    local d = Map.GetPlotDistance(hx, hy, m[3], m[4])
+                    if d < nd then near, nd = m, d end
+                    if m[5] and d < sd then scout, sd = m, d end
+                end
+                if near and nd <= {MAXD} then
+                    local s = "||"
+                    if scout and sd <= {MAXD} then s = scout[1] .. "|" .. scout[2] .. "|" .. sd end
+                    print("HUT|" .. hx .. "|" .. hy .. "|" .. near[1] .. "|" .. near[2] .. "|" .. nd .. "|" .. s)
+                end
+            end
+        end
+    end
+end
+print("{SENTINEL}")
+""".replace("{MAXD}", str(HUT_MAX_DIST)).replace("{SENTINEL}", SENTINEL)
+
+
+def parse_huts(lines: list[str]) -> list[dict]:
+    out = []
+    for line in lines:
+        p = line.strip().split("|")
+        if len(p) != 9 or p[0] != "HUT":
+            continue
+        try:
+            row = {
+                "x": int(p[1]),
+                "y": int(p[2]),
+                "unit_id": int(p[3]),
+                "unit_type": p[4],
+                "distance": int(p[5]),
+                "scout_id": int(p[6]) if p[6] else None,
+                "scout_type": p[7] or None,
+                "scout_distance": int(p[8]) if p[8] else None,
+            }
+        except ValueError:
+            continue
+        out.append(row)
+    return out
+
+
+def build_pins_query() -> str:
+    """InGame: the local player's map pins as ``PIN|x|y|icon|name``.
+
+    ``#pins`` reports 0 even when pins exist, so this iterates with pairs.
+    Pipes and line breaks in the user's pin text are replaced.
+    """
+    return """
+local me = Game.GetLocalPlayer()
+local ok, pins = pcall(function() return PlayerConfigurations[me]:GetMapPins() end)
+if ok and pins then
+    for _, p in pairs(pins) do
+        local nm = tostring(p:GetName() or ""):gsub("|", "/"):gsub("[\\r\\n]", " ")
+        local ic = tostring(p:GetIconName() or ""):gsub("|", "/"):gsub("[\\r\\n]", " ")
+        print("PIN|" .. p:GetHexX() .. "|" .. p:GetHexY() .. "|" .. ic .. "|" .. nm)
+    end
+end
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+
+
+def parse_pins(lines: list[str]) -> list[dict]:
+    out = []
+    for line in lines:
+        p = line.strip("\r\n").split("|", 4)
+        if len(p) != 5 or p[0] != "PIN":
+            continue
+        try:
+            out.append({"x": int(p[1]), "y": int(p[2]), "icon": p[3], "name": p[4][:60]})
+        except ValueError:
+            continue
+    return out
+
+
 def parse_empire_resources_response(
     lines: list[str],
 ) -> tuple[

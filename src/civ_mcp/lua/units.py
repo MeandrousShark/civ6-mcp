@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from typing import NamedTuple
 
 from civ_mcp.lua._helpers import (
     _LUA_RES_VISIBLE,
@@ -213,15 +214,15 @@ if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, true
     {_bail("ERR:CANNOT_MOVE|Unit cannot move (invalid state)")}
 end
 -- Pre-check: stacking conflict at target tile
+-- One unit per formation class per tile (land combat, support, civilian...)
 local unitInfo = GameInfo.Units[unit:GetType()]
-local isCivilian = (unitInfo and unitInfo.FormationClass == "FORMATION_CLASS_CIVILIAN")
+local myClass = unitInfo and unitInfo.FormationClass
 local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
-if tgtUnits then
+if tgtUnits and myClass then
     for other in tgtUnits:Units() do
         if other:GetOwner() == me then
             local otherInfo = GameInfo.Units[other:GetType()]
-            local otherCivilian = (otherInfo and otherInfo.FormationClass == "FORMATION_CLASS_CIVILIAN")
-            if isCivilian == otherCivilian then
+            if otherInfo and otherInfo.FormationClass == myClass then
                 local otherName = otherInfo and otherInfo.UnitType or "unit"
                 {_bail_lua(f'"ERR:STACKING_CONFLICT|Friendly " .. otherName .. " already on ({target_x},{target_y}). Cannot stack same formation class."')}
             end
@@ -1190,6 +1191,75 @@ print("{SENTINEL}")
 """.replace("EXCLUDE_TABLE", _exclude_lua(exclude_ids)).replace("{SENTINEL}", SENTINEL)
 
 
+def build_our_units_list() -> str:
+    """InGame: our units as ``UNIT|id|type|x|y|moves|military|awake|full_moves`` rows, then ``UNITEND|count``.
+
+    military is 1 when Combat or RangedCombat is above 0 (as snapshot's _is_mil).
+    awake is 0 when the unit has an order (fortify, sleep, sentry, hold, heal).
+    It defaults to 1 when the activity can't be read.
+    full_moves is 1 when the unit has all its moves, so it hasn't been moved yet.
+    """
+    return """
+local me = Game.GetLocalPlayer()
+local n = 0
+for _, u in Players[me]:GetUnits():Members() do
+    local info = GameInfo.Units[u:GetType()]
+    local ut = info and info.UnitType or "UNKNOWN"
+    local cs = info and info.Combat or 0
+    local rs = info and info.RangedCombat or 0
+    local mil = (cs > 0 or rs > 0) and 1 or 0
+    local full = 0
+    if u:GetMovesRemaining() >= u:GetMaxMoves() then full = 1 end
+    local awake = 1
+    if ActivityTypes ~= nil and ActivityTypes.ACTIVITY_AWAKE ~= nil then
+        local ok, act = pcall(function() return UnitManager.GetActivityType(u) end)
+        if ok and act ~= nil then awake = (act == ActivityTypes.ACTIVITY_AWAKE) and 1 or 0 end
+    end
+    print("UNIT|" .. u:GetID() .. "|" .. ut .. "|" .. u:GetX() .. "|" .. u:GetY() .. "|" .. u:GetMovesRemaining() .. "|" .. mil .. "|" .. awake .. "|" .. full)
+    n = n + 1
+end
+print("UNITEND|" .. n)
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+
+
+class OwnedUnit(NamedTuple):
+    unit_id: int
+    unit_type: str
+    x: int
+    y: int
+    moves: float
+    military: bool
+    awake: bool
+    full_moves: bool
+
+
+def parse_our_units(lines: list[str]) -> list[OwnedUnit]:
+    """Our units from build_our_units_list; ValueError unless UNITEND confirms the count."""
+    units: list[OwnedUnit] = []
+    end: int | None = None
+    for line in lines:
+        p = line.split("|")
+        if p[0] == "UNIT" and len(p) == 9:
+            units.append(
+                OwnedUnit(
+                    int(p[1]),
+                    p[2],
+                    int(p[3]),
+                    int(p[4]),
+                    float(p[5]),
+                    p[6] == "1",
+                    p[7] == "1",
+                    p[8] == "1",
+                )
+            )
+        elif p[0] == "UNITEND" and len(p) == 2:
+            end = int(p[1])
+    if end is None or end != len(units):
+        raise ValueError(f"unit list incomplete ({len(units)} units, end {end})")
+    return units
+
+
 def build_automate_explore(unit_index: int) -> str:
     """Automate a unit's exploration (InGame context)."""
     return f"""
@@ -2022,6 +2092,45 @@ def diff_threats(
     return disappeared, new_threats, moved
 
 
+UNIT_CLASS_TAGS = {
+    "PROMOTION_CLASS_LIGHT_CAVALRY": "cavalry",
+    "PROMOTION_CLASS_HEAVY_CAVALRY": "cavalry",
+    "PROMOTION_CLASS_ANTI_CAVALRY": "anti_cavalry",
+}
+
+
+def build_unit_class_query() -> str:
+    """InGame: UCLASS|unit_type|tag for cavalry, anti-cavalry and build-charge unit types.
+
+    Tag is the PromotionClass for cavalry/anti-cavalry, or BUILDER for any unit
+    type whose Units row has BuildCharges > 0.
+    """
+    return """
+for row in GameInfo.Units() do
+    local pc = row.PromotionClass
+    if pc == "PROMOTION_CLASS_LIGHT_CAVALRY" or pc == "PROMOTION_CLASS_HEAVY_CAVALRY"
+        or pc == "PROMOTION_CLASS_ANTI_CAVALRY" then
+        print("UCLASS|" .. row.UnitType .. "|" .. pc)
+    end
+    if (row.BuildCharges or 0) > 0 then print("UCLASS|" .. row.UnitType .. "|BUILDER") end
+end
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+
+
+def parse_unit_classes(lines: list[str]) -> dict[str, list[str]]:
+    """UCLASS lines -> {"cavalry": [...], "anti_cavalry": [...], "builder": [...]}."""
+    out: dict[str, set[str]] = {"cavalry": set(), "anti_cavalry": set(), "builder": set()}
+    for line in lines:
+        p = line.strip().split("|")
+        if len(p) != 3 or p[0] != "UCLASS":
+            continue
+        tag = "builder" if p[2] == "BUILDER" else UNIT_CLASS_TAGS.get(p[2])
+        if tag:
+            out[tag].add(p[1])
+    return {k: sorted(v) for k, v in out.items()}
+
+
 def build_pathing_estimate_query(unit_index: int, target_x: int, target_y: int) -> str:
     """InGame context: estimate turns for a unit to reach a destination.
 
@@ -2328,7 +2437,10 @@ def build_builder_tasks_query() -> str:
 
     Outputs TASK| lines for tiles needing work and BUILDER| lines for builder units.
     Uses hardcoded resource mapping and terrain heuristics for improvement recommendations.
-    Does NOT use CanStartOperation with remote tiles (corrupts engine state → crash).
+    Strategic tiles at their stockpile cap get no task. Also prints ALT| lines for the
+    alternative improvements per resource; GameState runs the GameCore placement check
+    (build_placement_check_query) over these tasks. Does NOT use CanStartOperation with
+    remote tiles (corrupts engine state → crash). ImprovementBuilder is nil in InGame.
     National Park tiles are skipped. Tasks are labeled with the tile's owning
     city (GetPlotPurchaseCity). Flooded tiles (needs a Flood Barrier,
     improvements can't be built or repaired) get priority "flooded" and
@@ -2386,6 +2498,11 @@ local resImpMap = {
     RESOURCE_PEARLS="IMPROVEMENT_FISHING_BOATS", RESOURCE_TURTLES="IMPROVEMENT_FISHING_BOATS",
     RESOURCE_WHALES="IMPROVEMENT_FISHING_BOATS",
 }
+-- Other improvements that take the resource (Improvement_ValidResources in the base
+-- data), tried after resImpMap's pick. Static: the iterator is the crash above.
+local resImpAlt = {
+    RESOURCE_OIL={"IMPROVEMENT_OFFSHORE_OIL_RIG"},
+}
 
 local function plotIsPark(plot)
     local ok, v = pcall(function() return plot:IsNationalPark() end)
@@ -2407,6 +2524,16 @@ local function artifactAt(plot)
     local info = GameInfo.Resources[r]
     if info and info.ResourceClassType == "RESOURCECLASS_ARTIFACT" then return info.ResourceType end
     return nil
+end
+local function techReady(impName)
+    local info = GameInfo.Improvements[impName]
+    local tech = info and info.PrereqTech and GameInfo.Technologies[info.PrereqTech]
+    return not tech or Players[me]:GetTechs():HasTech(tech.Index)
+end
+local function atStockCap(resIdx)
+    local okA, amt = pcall(function() return pRes:GetResourceAmount(resIdx) end)
+    local okC, cap = pcall(function() return pRes:GetResourceStockpileCap(resIdx) end)
+    return okA and okC and cap ~= nil and cap > 0 and amt >= cap
 end
 
 -- Scan city territory for tasks
@@ -2439,8 +2566,10 @@ for _, city in pCities:Members() do
                 local distIdx = plot:GetDistrictType()
                 local impIdx = plot:GetImprovementType()
                 local resIdx = plot:GetResourceType()
-                -- Unrevealed resources (e.g. aluminum before Radio) are hidden info
-                if resIdx >= 0 and not pRes:IsResourceVisible(resIdx) then resIdx = -1 end
+                -- Unrevealed resources (e.g. aluminum before Radio) are hidden info:
+                -- no resource task and no generic suggestion on that tile
+                local hiddenRes = resIdx >= 0 and not pRes:IsResourceVisible(resIdx)
+                if hiddenRes then resIdx = -1 end
 
                 -- Skip tiles with districts
                 if distIdx < 0 then
@@ -2464,7 +2593,19 @@ for _, city in pCities:Members() do
                     -- Check for unimproved resource tiles
                     elseif resIdx >= 0 and impIdx < 0 then
                         local resInfo = GameInfo.Resources[resIdx]
-                        if resInfo then
+                        -- Candidates: resImpMap's pick, then resImpAlt; the first with its tech known
+                        local names = {}
+                        if resInfo and resImpMap[resInfo.ResourceType] then
+                            names[1] = resImpMap[resInfo.ResourceType]
+                            for _, alt in ipairs(resImpAlt[resInfo.ResourceType] or {}) do names[#names + 1] = alt end
+                        end
+                        local validImp = names[1] or "UNKNOWN"
+                        for _, n in ipairs(names) do
+                            if techReady(n) then validImp = n; break end
+                        end
+                        -- No task for a strategic resource at its cap
+                        local skip = resInfo and resInfo.ResourceClassType == "RESOURCECLASS_STRATEGIC" and not blocked and atStockCap(resIdx)
+                        if resInfo and not skip then
                             local resClass = resInfo.ResourceClassType or ""
                             local resName = resInfo.ResourceType:gsub("RESOURCE_", "")
                             local priority = "normal"
@@ -2473,8 +2614,6 @@ for _, city in pCities:Members() do
                             elseif resClass == "RESOURCECLASS_BONUS" then priority = "high"
                             end
                             if blocked then priority = state end
-                            -- Find valid improvement via resource lookup table
-                            local validImp = resImpMap[resInfo.ResourceType] or "UNKNOWN"
                             -- Check tech prerequisite
                             if validImp ~= "UNKNOWN" then
                                 local impInfo = GameInfo.Improvements[validImp]
@@ -2503,13 +2642,14 @@ for _, city in pCities:Members() do
                     -- Uses terrain heuristics instead of CanStartOperation (which corrupts
                     -- engine state when called with remote tile coordinates, causing
                     -- EXCEPTION_ACCESS_VIOLATION during end_turn)
-                    elseif impIdx < 0 and resIdx < 0 and normalCount < maxNormal and not blocked then
+                    elseif impIdx < 0 and resIdx < 0 and not hiddenRes and normalCount < maxNormal and not blocked then
                         local featureIdx = plot:GetFeatureType()
                         local terrIdx = plot:GetTerrainType()
                         local terrInfo = terrIdx >= 0 and GameInfo.Terrains[terrIdx] or nil
                         local terrName = terrInfo and terrInfo.TerrainType or ""
                         local bestImp = nil
-                        if plot:IsHills() then
+                        -- Mines go on bare hills only (a forest or jungle must go first)
+                        if featureIdx < 0 and plot:IsHills() then
                             bestImp = "IMPROVEMENT_MINE"
                         elseif featureIdx >= 0 then
                             local fInfo = GameInfo.Features[featureIdx]
@@ -2539,6 +2679,12 @@ for _, city in pCities:Members() do
     end end
 end
 
+-- Tech-ready alternatives per resource, for the GameCore placement check
+for res, alts in pairs(resImpAlt) do
+    for _, imp in ipairs(alts) do
+        if techReady(imp) then print("ALT|" .. res:gsub("RESOURCE_", "") .. "|" .. imp) end
+    end
+end
 -- Print builder info
 for _, b in ipairs(builders) do
     print("BUILDER|" .. b.id .. "|" .. b.idx .. "|" .. b.x .. "," .. b.y .. "|" .. b.charges .. "|" .. string.format("%.1f", b.moves))
@@ -2603,3 +2749,61 @@ def parse_builder_tasks(
             continue
 
     return tasks, builders
+
+
+def parse_resource_alternatives(lines: list[str]) -> dict[str, list[str]]:
+    """Tech-ready alternative improvements per resource name, from ALT| lines."""
+    alts: dict[str, list[str]] = {}
+    for line in lines:
+        parts = line.split("|")
+        if line.startswith("ALT|") and len(parts) == 3:
+            alts.setdefault(parts[1], []).append(parts[2])
+    return alts
+
+
+def build_placement_check_query(cands: list[tuple[int, int, list[str]]]) -> str:
+    """GameCore: the first candidate improvement CanHaveImprovement accepts, per tile.
+
+    ``cands`` is [(x, y, [improvement types in preference order])]. Prints
+    PLACE|x|y|<type>, PLACE|x|y|NONE when the game accepts none, or PLACE|x|y|?
+    when a call fails (the caller keeps the task). ImprovementBuilder is nil in
+    InGame, so this runs in GameCore only.
+    """
+    rows = []
+    for x, y, imps in cands:
+        names = ",".join(
+            f'"{n}"' for n in imps if n.startswith("IMPROVEMENT_") and n.replace("_", "").isalnum()
+        )
+        rows.append(f"{{x={int(x)},y={int(y)},imps={{{names}}}}}")
+    return f"""
+local me = Game.GetLocalPlayer()
+local team = Players[me]:GetTeam()
+local cands = {{{",".join(rows)}}}
+for _, c in ipairs(cands) do
+    local plot = Map.GetPlot(c.x, c.y)
+    local verdict = "NONE"
+    for _, imp in ipairs(c.imps) do
+        local ok, v = pcall(function()
+            return ImprovementBuilder.CanHaveImprovement(plot, GameInfo.Improvements[imp].Index, team)
+        end)
+        if not ok then verdict = "?"; break end
+        if v then verdict = imp; break end
+    end
+    print("PLACE|" .. c.x .. "|" .. c.y .. "|" .. verdict)
+end
+print("{SENTINEL}")
+"""
+
+
+def parse_placement_check(lines: list[str]) -> dict[tuple[int, int], str]:
+    """Verdict per tile from PLACE| lines: an improvement type, NONE or ?."""
+    out: dict[tuple[int, int], str] = {}
+    for line in lines:
+        parts = line.split("|")
+        if not line.startswith("PLACE|") or len(parts) != 4:
+            continue
+        try:
+            out[(int(parts[1]), int(parts[2]))] = parts[3]
+        except ValueError:
+            continue
+    return out

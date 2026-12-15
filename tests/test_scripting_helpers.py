@@ -118,3 +118,38 @@ def test_siege_ring_gaps_skips_impassable_in_lua():
     civ = FakeCiv(["---END---"])
     helpers.siege_ring_gaps(civ, 5, 5)
     assert "IsImpassable" in civ.lua_calls[0][0]
+
+
+def test_cavalry_exposed():
+    rep = {"tripwires": [{"kind": "CAVALRY_EXPOSED", "unit_id": 1}, {"kind": "WOUNDED_EXPOSED"}]}
+    assert helpers.cavalry_exposed(rep) == [rep["tripwires"][0]]
+    assert helpers.cavalry_exposed({}) == []
+
+
+def test_idle_builders_from_snapshot_report_and_objects():
+    from types import SimpleNamespace
+
+    snap = {
+        "units": [
+            {"unit_id": 1, "unit_type": "UNIT_BUILDER", "build_charges": 2, "moves_remaining": 2},
+            {"unit_id": 2, "unit_type": "UNIT_BUILDER", "build_charges": 2, "moves_remaining": 0},
+            {"unit_id": 3, "unit_type": "UNIT_BUILDER", "build_charges": 0, "moves_remaining": 2},
+            {"unit_id": 4, "unit_type": "UNIT_MILITARY_ENGINEER", "build_charges": 1, "moves_remaining": 1},
+            {"unit_id": 5, "unit_type": "UNIT_GREAT_ENGINEER", "build_charges": 2, "moves_remaining": 2},
+            {"unit_id": 6, "unit_type": "UNIT_WARRIOR", "build_charges": 0, "moves_remaining": 2},
+        ]
+    }
+    assert [u["unit_id"] for u in helpers.idle_builders(snap)] == [1, 4]
+    # a snapshot's own class data adds modded builder types
+    snap["unit_classes"] = {"builder": ["UNIT_GREAT_ENGINEER"]}
+    assert [u["unit_id"] for u in helpers.idle_builders(snap)] == [1, 4, 5]
+    assert helpers.idle_builders(snap, builder_types=["UNIT_BUILDER"])[0]["unit_id"] == 1
+    # report rows use charges/moves
+    rep_units = [
+        {"unit_id": 7, "unit_type": "UNIT_BUILDER", "charges": 3, "moves": 2},
+        {"unit_id": 8, "unit_type": "UNIT_BUILDER", "charges": 3, "moves": 0},
+    ]
+    assert [u["unit_id"] for u in helpers.idle_builders(rep_units)] == [7]
+    obj = SimpleNamespace(unit_id=9, unit_type="UNIT_BUILDER", build_charges=1, moves_remaining=1.0)
+    assert helpers.idle_builders([obj]) == [obj]
+    assert helpers.idle_builders({}) == [] and helpers.idle_builders(None) == []

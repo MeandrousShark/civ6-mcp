@@ -256,7 +256,7 @@ def test_query_lists_open_session_resolutions() -> None:
     assert status.is_in_session
     assert [r.resolution_hash for r in status.resolutions] == [111]
     assert not status.resolutions[0].is_passed
-    assert status.resolutions[0].possible_targets == ["0:Civ0", "2:Civ2", "3:Civ3"]
+    assert status.resolutions[0].possible_targets == ["0:Civ0 (you)", "2:Civ2", "3:Civ3"]
 
 
 def test_query_outside_session_reports_passed_effects() -> None:

@@ -139,7 +139,14 @@ if Game.GetEras then
     local turnsLeft = 0
     local okC, cd = pcall(function() return eraManager:GetNextEraCountdown() end)
     if okC and type(cd) == "number" and cd >= 0 then turnsLeft = cd + 1 end
-    print("ERA|" .. eraName .. "|" .. eraScore .. "|" .. darkThresh .. "|" .. goldenThresh .. "|" .. turnsLeft)
+    -- End window: min/max end turn minus now, floored at 0 (InGame only; blank when absent).
+    local nowTurn = Game.GetCurrentGameTurn()
+    local minLeft, maxLeft = "", ""
+    local okMin, minEnd = pcall(function() return eraManager:GetCurrentEraMinimumEndTurn() end)
+    if okMin and type(minEnd) == "number" then minLeft = math.max(0, minEnd - nowTurn) end
+    local okMax, maxEnd = pcall(function() return eraManager:GetCurrentEraMaximumEndTurn() end)
+    if okMax and type(maxEnd) == "number" then maxLeft = math.max(0, maxEnd - nowTurn) end
+    print("ERA|" .. eraName .. "|" .. eraScore .. "|" .. darkThresh .. "|" .. goldenThresh .. "|" .. turnsLeft .. "|" .. minLeft .. "|" .. maxLeft)
 end
 local maxTurns = GameConfiguration.GetValue("GAME_MAX_TURNS") or 0
 print("MAXTURNS|" .. maxTurns)
@@ -513,6 +520,8 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
     era_dark_threshold = 0
     era_golden_threshold = 0
     era_turns_left = 0
+    era_min_turns_left: int | None = None
+    era_max_turns_left: int | None = None
     max_turns = 0
     difficulty = ""
     unit_breakdown: dict[str, int] | None = None
@@ -562,6 +571,8 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
                 era_dark_threshold = int(ep[3])
                 era_golden_threshold = int(ep[4])
                 era_turns_left = _int(ep[5]) if len(ep) > 5 else 0
+                era_min_turns_left = _int(ep[6]) if len(ep) > 6 and ep[6].strip() else None
+                era_max_turns_left = _int(ep[7]) if len(ep) > 7 and ep[7].strip() else None
         elif line.startswith("MAXTURNS|"):
             ep = line.split("|")
             if len(ep) >= 2:
@@ -628,6 +639,8 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
         era_dark_threshold=era_dark_threshold,
         era_golden_threshold=era_golden_threshold,
         era_turns_left=era_turns_left,
+        era_min_turns_left=era_min_turns_left,
+        era_max_turns_left=era_max_turns_left,
         max_turns=max_turns,
         difficulty=difficulty,
         game_speed=game_speed,

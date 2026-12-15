@@ -14,9 +14,9 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Plan districts against the population cap (1 district + 1 per 3 pop); a city's first slot should go to its highest-value district.
   - **Why:** T37 Rome game, Rome's only slot (pop 3) went to a Government Plaza, so the planned Campus couldn't start; `get_district_advisor` returned "no valid tiles" without saying why.
-  - **Check:** Before queuing a district, count the city's districts vs `1 + floor((pop - 1) / 3)`; if full, grow the city or place it elsewhere.
+  - **Check:** `get_district_advisor` returns `ERR:DISTRICT_CAP` when the city is full; grow the city or place it elsewhere.
   - **Also:** Districts can't go on rainforest until Bronze Working, on marsh until Irrigation (the feature-removal tech), even though `get_district_advisor` lists those tiles (T39 Ravenna). `run_lua` `CityManager.CanStartOperation(city, CityOperationTypes.BUILD, {PARAM_DISTRICT_TYPE, PARAM_X, PARAM_Y}, true)` gives the real answer per tile.
-  - **Also:** Don't quote the advisor's adjacency number; check it with the engine first. T130 India game, `get_district_advisor` called Patna's Campus at (26,30) "+7" and I repeated it (user asked where it came from); the game says +3, because the advisor counted Giant's Causeway tiles that only boost Holy Sites. Check: `plot:GetAdjacencyYield(me, city:GetID(), districtIndex, yieldIndex)` (InGame) on the top tiles.
+  - **Also:** T130 India game, the advisor's adjacency once counted Giant's Causeway for a Campus ("+7" vs the real +3). It now reads the engine's `GetAdjacencyYield`, so its numbers are quotable.
 
 - **Rule:** Settle on fresh water (river, lake, oasis) whenever a site within a tile or two of the advisor's pick has it.
   - **Why:** T54 Rome game, `get_settle_advisor` ranked dry (64,23) top; the user pointed out (63,22) next to it is river floodplains with fresh water (5 base housing vs 3 coastal, 2 dry).
@@ -56,13 +56,22 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
   - **Also:** Some policies are government-exclusive (`GameInfo.Policy_GovernmentExclusives_XP2`): New Deal is Democracy-only, so I planned around it for 20 turns while on Monarchy (T171). Check exclusives and the current government before a plan depends on a card.
   - **Also:** Upgrades and units can need a strategic resource we don't have: Bombard -> Artillery needs 1 Oil each (T170). Check the unit's resource cost before planning a siege around an upgrade.
 
+- **Rule:** Read the buy price in its own call before any `purchase_item`, and compare it with the turns to build and what the gold is reserved for.
+  - **Why:** T142 India game, I bought a Spy in Delhi for 1200g (of 1230g) in the same command that printed the price; Delhi could build it in 11 turns, and the gold was earmarked for Cuirassier upgrades at Ballistics.
+  - **Check:** Price check and purchase are separate calls; if a buy costs more than ~25% of the treasury or the item builds in under ~12 turns, build it instead unless the turn count is the point.
+
+- **Rule:** Only buy what the game's own UI offers for that yield; the engine's purchase check is looser than the rules.
+  - **Why:** T138 India game, `purchase_item` bought Mpinda's Walls for 320g; the user pointed out walls can't be bought in the GUI. `CityManager.CanStartCommand(PURCHASE)` said yes, but the Production Panel also requires the item's `PurchaseYield` to match (`YIELD_GOLD`, or `YIELD_FAITH`/faith purchase enabled), and walls have none.
+  - **Also:** T142, a Spy (no PurchaseYield either) went through for 1200g because the daemon still ran the pre-fix code; the user caught it, and I deleted the spy and refunded the gold by Lua. Restart the daemon as soon as a fix lands, before the next call.
+  - **Check:** `purchase_item` and `get_city_production` now apply the PurchaseYield rule; if a buy price looks surprising (walls, wonders, districts), check `GameInfo.Buildings[x].PurchaseYield` before spending.
+
 - **Rule:** Confirm a Great Person's id by name before patronizing.
   - **Why:** T129 Rome game, I meant to buy Brunelleschi (Great Engineer, 2 charges of +315 production on wonders) and used the id printed under the Great Merchant's block, buying Raja Todar Mal for 1340 faith instead.
   - **Check:** `get_great_people` now prints `(individual_id: N)` on each person's header line; match the id to the name there. The result line names who was patronized, so stop if it's the wrong name.
 
 - **Rule:** When `get_game_overview` shows era score below the Dark Age threshold, start buying era score that turn; the era can end on any turn.
   - **Why:** T162 Rome game, the overview showed 136 vs Dark Age <149 and I put it off; the Atomic Era began T169 and we entered a Dark Age, which flipped Shedet's loyalty from -6.6 to +7.7/t and stalled the plan to take it by loyalty.
-  - **Check:** Any turn the overview says "short of avoiding Dark Age", list the cheapest moments in reach (districts, wonders, captures, first-to-reach techs/civics, great people) and schedule them in the next 3-5 turns.
+  - **Check:** The `ERA_DARK_RISK` tripwire now fires any turn we're below the threshold; when it does, list the cheapest moments in reach (districts, wonders, captures, first-to-reach techs/civics, great people) and schedule them in the next 3-5 turns.
 
 - **Rule:** Higher Y is north on the map; describe directions to the user with that convention.
   - **Why:** T96 India game, I called the barbarian camp at (19-21,34-35) "south of Delhi" (19,32); the user said I was looking at the map upside down. The old AGENTS.md note said higher Y = south, and the tool's lost-contact hints used it too. The engine says `DIRECTION_NORTHEAST` from (19,32) is (19,33).
@@ -76,8 +85,8 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Every turn, list builders with charges and moves and give each one a job; an idle builder wastes its production every turn it sits.
   - **Why:** T101-115 India game, two builders (one bought for Madurai, one new from Calcutta) sat idle for turns while I focused on the war (user correction).
-  - **Check:** Lua over `Players[me]:GetUnits()` for builders with `GetBuildCharges() > 0` and moves left, then `get_builder_tasks`. Rank by what the empire is short of, not the tool's labels: luxuries first when `AMENITY_SHORT` fires, and skip strategic mines when that resource is at its stockpile cap.
-  - **Also:** Never chain `improve` right after a `move` without checking the move arrived; on `STOPPED_MID_PATH` the improve lands on whatever tile the builder stopped on. T131 India game, a niter-mine dispatch to (23,19) built a mine on the (20,19) hill instead (harmless that time). Check: the move result says `now_at` equals the target before sending `improve`.
+  - **Check:** The `IDLE_BUILDER` tripwire names builders that did nothing last turn; `idle_builders(report)` lists ones with charges and moves before a script ends. `get_builder_tasks` already puts luxuries first when amenities are short and skips strategics at their cap.
+  - **Also:** Pass `target_x`/`target_y` to `improve` after a move; it refuses with `NOT_AT_TARGET` if the builder stopped short (T131 India game, a niter mine landed on the wrong hill).
 
 - **Rule:** Never park a builder on an unescorted outer-ring tile waiting for a tech; keep it next to the city or working an owned inner tile.
   - **Why:** T1 Rome game, builder sent to wait by the 3rd-ring gypsum (67,21) for Mining. The city wouldn't work that tile for ages, and barb scouts/spearmen showed up nearby by T10.
@@ -94,7 +103,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Don't take `get_builder_tasks` resource tasks or improvement picks on faith; confirm the resource is visible to us and the improvement is valid on that terrain.
   - **Why:** T110 Rome game, it listed an URGENT aluminum mine at (61,22) before Radio (user correction); the tile is flat jungle, so the mine was invalid anyway, and `get_map_area` didn't show the aluminum. Its builder-task and `get_cities` resource scans skip the `IsResourceVisible` check. It also suggested a mine on jungle hills (61,21).
-  - **Check:** The resource shows in `get_map_area` on that tile, and the terrain/feature fits (mines on hills without forest/jungle, lumber mills on forest, farms on open flat land).
+  - **Check:** `get_builder_tasks` now drops hidden resources and asks the game (`CanHaveImprovement`) before suggesting; if a pick still looks wrong, confirm in `get_map_area`.
 
 - **Rule:** Don't plan to act on the same turn you move onto or through rough terrain; arrive with moves left or a turn early.
   - **Why:** T8 Rome game, builder moved onto forest-hills (67,25) (mv:3) and could not chop until next turn. T14, builder pathed (67,24) jungle -> (67,22) and had no moves left to farm; settler also stalled short of jungle (68,20).
@@ -103,8 +112,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
   - **Also:** Crossing a river with no bridge ends the unit's movement. T110 Rome game, the Eques (5 moves) went (54,9) -> (53,7) across a river to attack a barb warrior and arrived with 0 moves. Check `IsRiverCrossingToPlot` along the path, not just on the attack edge.
   - **Also:** T18 India game, the warrior crossed a river to reach a barb scout and every attack (tool and direct Lua) silently did nothing; I also kept targeting the tile the scout had left (user correction). Before an attack, confirm the target is visible right now (`PlayersVisibility[me]:IsVisible(x,y)` and a unit actually on the tile) and approach from the same river bank.
   - **Also:** T45-46 India game, I bought a Builder to build the first Stepwell (+4 era score) on the era's last turn; the 2-tile walk to (21,32) used both moves and the build slipped a turn (the user had warned "not enough turns"). For a deadline build, `get_pathing_estimate` must show the tile reachable with a move to spare, or buy the tile next to the city.
-  - **Also:** Moving next to an enemy melee unit enters its zone of control, and the unit can't attack that turn. T113 Rome game, MaA stepped (52,7) -> (51,7) beside a 22 HP barb swordsman and the attack returned ZOC. To move and attack the same turn, the unit must already start adjacent, or the target must lack ZoC (ranged/siege units).
-  - **Also:** Don't eyeball adjacency on this offset grid; run `Map.GetPlotDistance` first. T125-128 India game, I sent five melee attacks at targets 2 tiles away; each returned `STOPPED_SHORT` and the unit lost its moves without moving. And a melee kill advances the attacker onto the target's tile, so attacking out of a just-captured city leaves it empty (T128 Mbanza Mpangu); attack from outside, or have a second unit ready to garrison.
+  - **Also:** Melee attacks at targets out of reach (zone of control, distance) now refuse with `NOT_REACHABLE` and keep the unit's moves (T113 Rome, T125-128 India). A melee kill still advances the attacker onto the target's tile, so attacking out of a just-captured city leaves it empty (T128 Mbanza Mpangu); attack from outside, or have a second unit ready to garrison.
 
 - **Rule:** A pillaged coastal improvement that a builder can't repair (REPAIR and BUILD_IMPROVEMENT both refused) has likely been lost to sea level rise; it needs a Flood Barrier in that city, not more builder turns.
   - **Why:** T176-T180 Rome game, the (53,7) coal mine near Brundisium refused repair for 3 turns while coal sat at 0; the user said sea level rise took it.
@@ -122,7 +130,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Scan for goody huts every turn while exploring, and send the nearest scout or unit to any hut it can reach before moving on.
   - **Why:** T8 and T15 India game, scouts walked right past huts at (19,25) and another (user correction). Huts gave +20 faith/+20 gold each, which bought the T11 pantheon, and each is a Voidsingers society roll.
-  - **Check:** Each turn, `run_lua` scan revealed plots for `IMPROVEMENT_GOODY_HUT`; any hut within ~2 turns of a scout or spare unit gets that unit this turn.
+  - **Check:** The snapshot lists huts near our units and fires `GOODY_HUT` within 4 tiles; that hut gets the nearest scout or spare unit this turn.
 
 - **Rule:** Promote a unit the turn its promotion comes up, scouts above all; XP earned while a promotion is pending (goody huts, exploring) is lost.
   - **Why:** T11-T18 India game, the north scout sat at 15/15 XP for 7 turns because `promote_unit` was refusing it; the user promoted it by hand (Ranger) and pointed out the lost hut XP.
@@ -132,10 +140,6 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
   - **Why:** T16 Rome game, warrior attacked a fortified barb spearman at (69,31) after I assumed 25 vs 25; the defender had +6 fortify and +2 support. It worked out (53 -> 16 HP), partly because the estimate also left out Discipline's +5.
   - **Check:** Defender's fortify (+3, +6 after two turns), support (+2 per adjacent friendly, only if the defender has Military Tradition), terrain (+3 hills, +3 woods, +5 across a river) vs your policy/promotion bonuses; policy cards like Discipline aren't in the estimate. Skip if your effective CS is well below theirs. Full combat numbers are in `deity-playbook.md`.
   - **Also:** Before stepping a ranged unit out to shoot, confirm line of sight from the new tile: hills, forest, jungle or mountains between it and the target block the shot (T32 Rome game, archer moved to (67,20) and couldn't hit (65,19) past the hill at (66,19)). Prefer firing from tiles where `get_units` already lists `CAN ATTACK`.
-
-- **Rule:** To melee-attack a city with no unit in it, use `run_lua` (context `ingame`), since `unit_action attack` returns NO_ENEMY on an empty city tile.
-  - **Why:** T62 Rome game, Legion next to empty Tarsus (65,13) got NO_ENEMY from `unit_action`.
-  - **Check:** `local p={} p[UnitOperationTypes.PARAM_X]=X p[UnitOperationTypes.PARAM_Y]=Y p[UnitOperationTypes.PARAM_MODIFIERS]=UnitOperationMoveModifiers.ATTACK; UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, p)`, then verify city HP via `GetDistrict(CITY_CENTER):GetDamage(DefenseTypes.DISTRICT_GARRISON)`.
 
 - **Rule:** At war, use spare fast units (scouts, chariots) to pillage enemy improvements and districts next to their cities; `unit_action` has no pillage, so do it through `run_lua`.
   - **Why:** T36-37 Rome game, scout 1 sat on Zranka's Pairidaeza for a turn doing nothing until the user said to pillage; the pillage gave +34 faith. Scouts can pillage and can also capture civilians (user-confirmed), so use them on lone AI settlers and builders too.
@@ -149,54 +153,26 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Keep every apostle at 1 or more spread charges; the last spread uses the unit up, while theological combat costs no charges.
   - **Why:** T163 Rome game, I was spending Debater apostles' spreads to re-flip Ravenna/Ostia; the user said to save one spread each so the combat apostles stay alive.
-  - **Check:** `u:GetSpreadCharges()` (InGame) before `spread_religion`; only spread if it's 2+. The tool's "charges remaining" readback can show the count before the spread.
+  - **Check:** `spread_religion` refuses an Apostle's last charge unless `allow_last=True`; only pass that when the apostle is meant to be used up.
 
 - **Rule:** End a Guru's turn out of reach of enemy apostles (more than their move range away, or behind our own apostles); it has no religious strength and dies to any theological attack.
   - **Why:** T161 Rome game, the Guru healed our apostles at (63,16), two tiles from a full-HP Spanish apostle at (65,14), and was gone the next turn.
   - **Check:** Before ending the turn, distance from the Guru to every visible enemy apostle/missionary is at least 5 tiles; heal first, then pull it back if it still has moves, otherwise heal from a safer tile next turn.
 
-- **Rule:** Get iron units by upgrading old units (about 5-6 iron + gold) rather than building new ones (10 iron), when iron is scarce.
-  - **Why:** T57 Rome game, with 7 iron left the user pointed out a Warrior -> Legion upgrade costs only ~5 iron (it took 6 + 100g); `get_units` labels it "UPGRADE to UNIT_SWORDSMAN" but civ uniques apply and it became a Legion.
-  - **Check:** Before buying an iron unit, look for warriors with `CAN UPGRADE` in `get_units` and compare iron cost.
-
 - **Rule:** Don't end a cavalry unit's turn within reach of an enemy spearman (anti-cavalry, +10 vs cavalry), even a wounded one.
   - **Why:** T65 Rome game, heavy chariot (64 HP) ended at (63,14) after hitting a catapult; a 43 HP Persian spearman two tiles away killed it.
-  - **Check:** Before moving cavalry, scan `get_units` threats for spearmen/pikemen within 2 tiles of the end tile; kill them first or end the move out of reach.
-
-- **Rule:** Melee-attack cities and units from tiles that aren't across a river from the target (+5 to the defender), even if it costs a turn to get around.
-  - **Why:** T69 Rome game, swordsman hit Tushpa (56,20) from (57,20) across a river and did 41 instead of ~55; the user said to cross to the far side first.
-  - **Check:** `run_lua`: `Map.GetPlot(tx,ty):IsRiverCrossingToPlot(Map.GetAdjacentPlot(tx,ty,d))` for d=0..5; send melee only to the `false` tiles and pin them.
-
-- **Rule:** Against a coastal city, bring naval melee (Galley) alongside the land army; naval melee can capture coastal cities and adds a second attack direction.
-  - **Why:** T67 Rome game, the Tarsus siege stalled after Persia bought a crossbow; the user bought a galley to assault from the sea (it can also be an era score moment for a first ship).
-  - **Check:** When a target city touches coast, confirm the water route with `UnitManager.GetMoveToPath` (galleys can't enter ocean) and plan a same-turn burst with the land melee.
-
-- **Rule:** Naval melee ships (Galley, Caravel) can't attack land units, even on coastal tiles; only plan them against ships, cities, and as blockers.
-  - **Why:** T105 Rome game, I planned for the caravel to soften the barb camp at (47,7) from the sea (user correction).
-  - **Check:** For land targets, count only land units and naval ranged (Quadrireme, Frigate) in the attack plan.
-  - **Also:** Naval melee is usually the fastest unit of its era, so use it for exploring and meeting civs (user tip, T105). Upgrading an old galley is far cheaper than buying a new ship (240g vs 640g for a Caravel).
-
-- **Rule:** During a siege, keep every tile next to the city occupied or adjacent to one of your zone-of-control units, and never leave a wounded unit within 2 tiles of a walled city. Ranged and siege units (slinger, archer, crossbow, catapult) have `ZoneOfControl="false"` in the game data, so they cover only the tile they stand on.
-  - **Why:** T82 Rome game, I moved a Man-At-Arms off (64,13) to hit a crossbow, which left the hills at (65,12) unzoned; Tarsus healed 184 -> 200. The same turn the 48 HP Onager stayed at (64,15), 2 tiles from Tarsus, and the city shot it dead (I'd only guarded against the crossbow).
-  - **Check:** Before ending a siege turn, `run_lua` over `Map.GetAdjacentPlot(cx,cy,d)` for d=0..5 and confirm each ring tile has your unit on it or a ZoC unit (`GameInfo.Units[u:GetType()].ZoneOfControl`) on a neighbor (`siege_ring_gaps` in `civ_mcp.scripting.helpers` does this); any unit under ~60 HP ends 3+ tiles from every walled enemy city, not just the target (T85, (63,13) was 2 tiles from Sparda (62,11)). Pillaging needs 2 moves left, so a 2-move unit can't step onto a farm and pillage the same turn. Check galley moves with `UnitManager.GetMoveToPath` first, since the city blocks coastal paths and the route can wrap the coast (T82 galley ended 6 tiles away).
+  - **Check:** `CAVALRY_EXPOSED` fires at turn start; before ending a turn, `cavalry_exposed(report)` in scripts, or check threats within 2 tiles of the cavalry's end tile.
 
 - **Rule:** When siege units can't see a city, upgrade the Observation Balloon to a Drone (Computers) rather than repositioning for turns.
   - **Why:** T166-T170 Rome game, two Bombards with a Balloon spent 4 turns hunting for line of sight to Shedet (forest and hills in the way); the user upgraded the Balloon to a Drone and both Bombards could see the city and one tile past it.
   - **Check:** `UnitManager.GetOperationTargets(unit, RANGE_ATTACK)` (InGame; plot index = y*width+x) must list the city's plot; if not, check for a Drone upgrade before moving the siege. Balloons can't stack with Bombards or DLV Mortars (same formation class).
 
-- **Rule:** Promote melee that will face crossbows/archers with Tortoise (+10 vs ranged attacks) before a siege.
-  - **Why:** T67 Rome game, the user gave both Legions Tortoise after crossbows shredded the Tarsus attackers.
-  - **Check:** Before pushing a city, look at the defenders in `get_units` threats; if ranged units defend, the next melee promotion goes to Tortoise.
-
-- **Rule:** Pull ranged units below ~50 HP out of enemy reach before ending the turn; don't leave them on open ground next to enemy units.
-  - **Why:** T56 Rome game, archer 720902 (36 HP) stayed on grass at (64,18) next to a Persian skirmisher after shooting, and died (first loss of the war).
-  - **Check:** At end of turn, any archer under 50 HP within 2 tiles of an enemy moves back, or doesn't attack that turn so it can retreat.
 
 ## Diplomacy and threats
 
 - **Rule:** Send a delegation the same turn you meet a civ, regardless of gold reserve.
   - **Why:** T27 Rome game, met Egypt and held the 25g delegation to protect the war-chest; on Deity the delegation's +3 nearly cancels the AI's built-in negative modifiers (user correction). Sent T28.
-  - **Check:** After any first-meeting diplomacy popup, `send_diplomatic_action(player_id, "DIPLOMATIC_DELEGATION")` before ending the turn. Once you have the Diplomatic Service civic delegations are gone; send a Resident Embassy (50g) instead.
+  - **Check:** After any first-meeting diplomacy popup, `send_diplomatic_action(player_id, "DIPLOMATIC_DELEGATION")` before ending the turn. Once you have the Diplomatic Service civic delegations are gone; send a Resident Embassy (50g) instead. The `civ review` Diplomacy block lists any met civ still missing one.
 
 - **Rule:** Check neighbors' diplomatic state every ~5 turns early; treat Unfriendly as "war in 10-20 turns" and start defense prep right away.
   - **Why:** T18 Rome game, Persia (3x military, cities 4-8 tiles away) slid from Neutral to Unfriendly after I settled Ravenna near them, and I hadn't rechecked since T7 (user caught it).
@@ -208,7 +184,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Declare friendship with every AI that is at Friendly status, unless it's a likely war target in the next ~30 turns. Friends can't declare war on you, which also stops pile-ons mid-war.
   - **Why:** T49 Rome game, mid-war with Persia; the user suggested befriending Egypt (1.5x our military) and it accepted. Per the user, the AI only accepts at Friendly; Neutral or Unfriendly will refuse (the tool lists `Can: Declare Friendship` even at Neutral, so don't trust that).
-  - **Check:** At each ~5-turn diplomacy check, `get_diplomacy`; any non-target civ at FRIENDLY gets `send_diplomatic_action(..., "DECLARE_FRIENDSHIP")`. If Neutral, work toward Friendly (delegation, embassy, its agenda).
+  - **Check:** The `civ review` Diplomacy block lists FRIENDLY civs we haven't befriended; any non-target one gets `send_diplomatic_action(..., "DECLARE_FRIENDSHIP")`. If Neutral, work toward Friendly (delegation, embassy, its agenda).
 
 - **Rule:** On meeting a civ from another continent, sell it surplus luxuries the same turn, and probe the price upward in `propose_trade` test mode before sending.
   - **Why:** T111 Rome game, user tip after meeting Spain. Spain took 1 Coffee for Jade (a new luxury for us) plus all 88 of its favor; Egypt (ally) paid all 392 of its favor for a duplicate Tobacco. Both civs were near broke on gold, so favor was the currency.
@@ -226,12 +202,12 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Only call `skip_remaining_units` after every unit that should move has been ordered; it zeroes the moves of all unmoved units, including marching armies and civilians.
   - **Why:** T64 Rome game, called it after the Tarsus fight and it froze 5 levied swordsmen, the settler, builder and scout for a turn.
-  - **Check:** Before calling it, `get_units` and confirm no unit with full moves still has a destination this turn.
+  - **Check:** It now refuses while an awake military unit that's new since the last `end_turn` has moves (`NEW_UNIT` tripwire lists them); civilians and marching armies still need a look at `get_units` first.
   - **Also:** A newly built military unit gets marching orders to the front the turn it appears; scan `end_turn` events for finished units before skipping. T136 India game, the first Mughal Sowar came out of Delhi mid-war and I skipped it in place (user correction).
 
 - **Rule:** Read the user's map pins (tacks) at the start of each batch and after they mention one; they mark settle spots and plans.
   - **Why:** T55 Rome game, the user asked if I could see their tacks; they'd pinned the fresh-water settle tile (63,22).
-  - **Check:** `run_lua` (context `ingame`): `for _,p in pairs(PlayerConfigurations[Game.GetLocalPlayer()]:GetMapPins()) do print(p:GetHexX(), p:GetHexY(), p:GetName(), p:GetIconName()) end`. `#pins` reports 0 even when pins exist, so iterate with `pairs`.
+  - **Check:** `civ snapshot` prints the pins (`Pins:` line); outside the daemon, `run_lua` `for _,p in pairs(PlayerConfigurations[Game.GetLocalPlayer()]:GetMapPins()) do print(p:GetHexX(), p:GetHexY(), p:GetName()) end` (`#pins` reports 0, so use `pairs`).
 
 - **Rule:** Drop map pins on every target, attack tile and settle site I'm planning around, and name them.
   - **Why:** T68 Rome game, I read Tushpa's location from game data through the fog; the user only saw borders and couldn't tell where I meant.
@@ -244,8 +220,13 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Queue World Congress votes the turn before the session, before the `end_turn` call that opens it; votes queued after `end_turn` reports "World Congress fires this turn" are never cast.
   - **Why:** T138 Rome game, `end_turn` opened the session and returned, I queued votes (scientist patronage, Gypsum), and the retry ended the turn without them. Tea and B-on-Artists passed and none of our 708 favor (or free votes) was used.
+  - **Also:** T147 India game, the stale-hash vote I queued the turn before matched nothing, so the handler cast default votes (A, target 0) and left the congress stuck in its turn segment; `end_turn` called it a stuck AI turn. I cast by hand with `__civmcp_wc_cast(prefs, true)`. Yield targets are matched by value (`LOC_YIELD_GOLD_NAME`), so `target: 1` would have voted Production. Until the WC fixes land, don't pre-queue stale hashes; when the session opens, check `Game.GetCurrentTurnSegment()` against `TURNSEG_WORLDCONGRESS_1` and vote on the new rows.
   - **Check:** When `get_world_congress` shows 1 turn to the next session, read the agenda with `Game.GetWorldCongress():GetResolutions(Game.GetLocalPlayer())` (InGame) and `queue_wc_votes` before ending that turn. Afterwards confirm favor dropped.
-  - **Also:** Only vote on resolutions with `IsNew == true`; until the session is active, `GetResolutions` and `get_world_congress` return last session's results (`IsNew false`, `ChosenThing` set). T117 India game, I keyed votes to the old World Religion/Luxury hashes, so they matched nothing; the real agenda (Urban Development, Military Advisory) got only default free votes for target 0, and the 3 bought votes were never spent (user correction). If the agenda isn't new yet, wait until the session is active, then read and vote. Non-player targets are LOC keys (`LOC_RELIGION_CUSTOM`, `LOC_RESOURCE_OLIVES_NAME`).
+  - **Also:** Only vote on resolutions with `IsNew == true`; until the session is active, `GetResolutions` and `get_world_congress` return last session's results (`IsNew false`, `ChosenThing` set). T117 India game, I keyed votes to the old World Religion/Luxury hashes, so they matched nothing; the real agenda (Urban Development, Military Advisory) got only default free votes for target 0, and the 3 bought votes were never spent (user correction). `queue_wc_votes` warns on `IsNew=false` hashes before the session and refuses them once it's open (it casts at once then); if `end_turn` pauses with the session open, re-read the agenda and vote on the new rows. Non-player targets are LOC keys (`LOC_RELIGION_CUSTOM`, `LOC_RESOURCE_OLIVES_NAME`).
+
+- **Rule:** On Border Control Treaty, put 2 votes on Option A for ourselves (our new districts become culture bombs); don't spend favor on resolutions that don't matter much, like Mercenary Companies.
+  - **Why:** T147 India game, I voted B on Gaul and B-Gold on Mercenary Companies; A went to Kongo, the civ we're at war with (user correction). The AI splits its votes across targets, so 2 votes on ourselves usually wins. Our own player showed as "Unmet Player" in the target list, and the tool printed each outcome as the other option, so I never saw the self target.
+  - **Check:** `get_world_congress` now labels us "(you)" and reads outcomes from `ChosenOption`; find our target on every player-targeted resolution before choosing.
 
 - **Rule:** Never upvote a hostile emergency (Nuclear, Military, Religious, etc.) in a World Congress special session unless we want war with its target; voting yes made us a member, and members go to war with the target.
   - **Why:** T203 Rome game, I upvoted Egypt's Nuclear Emergency against Australia (our space rival) thinking it only isolated them; it passed and T204 opened with NEW_WAR: War with Australia (1 nuke in stock, GDRs, jets) mid space race.
@@ -253,7 +234,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 
 - **Rule:** Size World Congress votes to beat the most any rival can afford, plus one; don't dump favor.
   - **Why:** T188 Rome game, I put 13 votes (468 favor) on Diplomatic Victory A-Rome; the user pointed out no AI could buy more than 8, so 9 votes (216 favor) would have won the same +4 DVP.
-  - **Check:** Before `queue_wc_votes`, `run_lua` (InGame) `Players[i]:GetFavor()` for each rival, convert to max votes with the cost table from `get_world_congress` (1 free + cumulative costs), and buy max+1. Add more only if several rivals clearly back the same target (their votes add up).
+  - **Check:** In the vote window, `get_world_congress` prints each rival's favor, its max affordable votes and the count that beats any single rival; buy that. Add more only if several rivals clearly back the same target (their votes add up).
 
 - **Rule:** When a spy arrives in a new foreign city, run Gain Sources there before any offensive op (Steal Tech Boost, Siphon Funds, etc.).
   - **Why:** T144 Rome game, I sent recruit spy Ortensia straight into Steal Tech Boost in Sydney; the user said to gather sources first, which improves later ops in that city. The user then cancelled the running mission by selecting the spy unit and switched it to Gain Sources.
@@ -266,7 +247,7 @@ Mistakes to avoid in any game. Add an entry as soon as the user corrects you or 
 - **Rule:** Don't chain `end_turn` in the same command as purchases, attacks or other actions whose result matters; read their results first.
   - **Why:** T160 Rome game, a Bombard buy for the Edfu siege failed (another Bombard stood on the city tile) and the same command ended the turn, losing a turn of siege prep.
   - **Check:** `end_turn` runs in its own call, after every PURCHASED/attack/production line has been read.
-  - **Also:** Never truncate `end_turn` output (`| head -2`). T110 India game, the first call didn't advance and its "Choose a Civic" blocker was cut off; I retried without reading it and ended a turn with culture idle (user caught it). At T107 a boosted Feudalism had also finished in 1 turn with the slot left empty. If the turn didn't advance, read the whole result and clear every blocker; at turn start, treat `NO_CIVIC`/`NO_RESEARCH` tripwires as must-fix and confirm with `GetProgressingCivic()`/`GetResearchingTech()` (not -1).
+  - **Also:** Never truncate `end_turn` output (`| head -2`). T110 India game, the first call didn't advance and its "Choose a Civic" blocker was cut off; I retried without reading it and ended a turn with culture idle (user caught it). At T107 a boosted Feudalism had also finished in 1 turn with the slot left empty. T140 India game, I piped `end_turn` through `tail -14`; the call had advanced to T141 and returned T141's blockers, and I cleared them thinking it was still T140, so T141 ended with the whole siege army idle. If the turn didn't advance, read the whole result and clear every blocker; at turn start, treat `NO_CIVIC`/`NO_RESEARCH` tripwires as must-fix and confirm with `GetProgressingCivic()`/`GetResearchingTech()` (not -1).
 
 - **Rule:** FireTuner doesn't work in hotseat, and probing it there crashes the game. Never send `LSQ:` (or anything past `APP:`) to the tuner unless it's a single-player game.
   - **Why:** 2026-12-13, two hotseat probes. In hotseat the tuner listens on 4319 (not 4318) and answers `APP:` as Civ 6, but `LSQ:` returns no Lua states and the game crashes right after (EXCEPTION_ACCESS_VIOLATION reading 0x0). It happened at the "Player 1's turn" curtain and again mid-turn on the map.

@@ -27,6 +27,31 @@ WC_HANDLER_CHECK_LUA = (
     f'and "HANDLER_SET" or "NO_HANDLER"); print("{lq.SENTINEL}")'
 )
 
+# InGame: the tech/civic in progress (-1 when none), and for an empty slot
+# whether the game offers anything to fill it (CanResearch/CanProgress).
+IDLE_SLOTS_LUA = f"""
+local me = Game.GetLocalPlayer()
+local te = Players[me]:GetTechs()
+local cu = Players[me]:GetCulture()
+local techIdx = te:GetResearchingTech()
+local civicIdx = cu:GetProgressingCivic()
+local techOpen, civicOpen = 0, 0
+if techIdx < 0 then
+    for row in GameInfo.Technologies() do
+        local ok, can = pcall(function() return te:CanResearch(row.Index) end)
+        if ok and can then techOpen = 1 break end
+    end
+end
+if civicIdx < 0 then
+    for row in GameInfo.Civics() do
+        local ok, can = pcall(function() return cu:CanProgress(row.Index) end)
+        if ok and can then civicOpen = 1 break end
+    end
+end
+print("IDLE|" .. techIdx .. "|" .. civicIdx .. "|" .. techOpen .. "|" .. civicOpen)
+print("{lq.SENTINEL}")
+"""
+
 
 async def _special_session_message(
     gs: GameState, status: lq.WorldCongressStatus | None = None
@@ -91,6 +116,86 @@ async def _poll_special_session(
     return await _special_session_message(gs)
 
 
+WC_STALL_GRACE = 6.0  # seconds the first session stage must persist before we act on it
+
+
+def _open_session_pause(status: lq.WorldCongressStatus, note: str = "") -> str:
+    """Pause message for a regular World Congress session that needs our votes."""
+    return (
+        "Turn paused: World Congress session open, vote required. "
+        f"{note}"
+        "Call queue_wc_votes(votes=...) with this session's hashes (it casts at "
+        "once and resumes the congress while the session is open), then end_turn() "
+        "again. Do not wait.\n\n" + nr.narrate_world_congress(status)
+    )
+
+
+async def _stalled_session_message(gs: GameState, state: dict) -> str | None:
+    """Pause message if the regular session is open and holding the turn, else None.
+
+    Not voted: ask for votes. Voted but still in the session stage: send
+    ACTION_ENDTURN once (like the popup's OnAccept) and return None so polling
+    re-checks; if it is still open after that, say so. InGame queries, so only
+    call once polling has gone quiet.
+    """
+    info = await gs.wc_session_state()
+    if info is None or not info[0]:
+        return None
+    try:
+        status = await gs.get_world_congress()
+    except Exception:
+        log.debug("WC stall check failed", exc_info=True)
+        return None
+    if not status.is_in_session or status.special_session:
+        return None
+    if not [r for r in status.resolutions if not r.is_passed]:
+        return None
+    if not info[1]:
+        return _open_session_pause(status)
+    if not state.get("resumed"):
+        state["resumed"] = True
+        try:
+            await gs.resume_world_congress()
+        except Exception:
+            log.debug("WC resume failed", exc_info=True)
+        return None
+    return (
+        "Turn paused: World Congress session is still open although our votes are "
+        "in and the congress was resumed. Call end_turn() again; if it stays here, "
+        "check get_world_congress.\n\n" + nr.narrate_world_congress(status)
+    )
+
+
+async def _poll_wc_stall(gs: GameState, state: dict, waited: float) -> str | None:
+    """Message if the regular session has held the turn for a few polls, else None.
+
+    A cheap GameCore segment probe runs each poll; the InGame confirm runs only
+    once the first session stage has persisted for WC_STALL_GRACE seconds, then at
+    most every SPECIAL_PROBE_INTERVAL.
+    """
+    try:
+        lines = await gs.conn.execute_read(lq.build_wc_stage1_probe())
+    except Exception:
+        log.debug("WC stage probe failed", exc_info=True)
+        return None
+    seg = "unknown"
+    for l in lines or []:
+        if isinstance(l, str) and l.startswith("WC_STAGE1|"):
+            seg = l.split("|", 1)[1]
+    if seg == "0":
+        state.pop("since", None)
+        return None
+    if seg == "unknown" and waited < SPECIAL_PROBE_START:
+        return None
+    since = state.setdefault("since", waited)
+    if waited - since < WC_STALL_GRACE:
+        return None
+    if waited - state.get("last", -1e9) < SPECIAL_PROBE_INTERVAL:
+        return None
+    state["last"] = waited
+    return await _stalled_session_message(gs, state)
+
+
 async def _first_blocker_hint(gs: GameState) -> str:
     """' Blocked by X (hint).' for the first end-turn blocker, or ''."""
     try:
@@ -130,6 +235,30 @@ async def _cast_wc_votes_if_in_session(gs: GameState) -> tuple[str | None, bool]
             "now; check get_game_overview, and if the turn has not advanced, call "
             "end_turn() again."
         ), True
+    if result == "WC_NO_MATCH" or result.startswith("WC_BAD_TARGET"):
+        if result == "WC_NO_MATCH":
+            note = (
+                "The queued votes match no resolution on this agenda, so nothing "
+                "was cast. "
+            )
+        else:
+            parts = result.split("|")[1:]
+            pairs = ", ".join(
+                f"resolution {h} target {v!r}" for h, v in zip(parts[::2], parts[1::2])
+            )
+            note = (
+                f"Unknown target for {pairs}; nothing was cast. Use the [target=N] "
+                "numbers shown below. "
+            )
+        try:
+            status = await gs.get_world_congress()
+            return _open_session_pause(status, note), False
+        except Exception:
+            log.debug("WC agenda read failed", exc_info=True)
+            return (
+                "Turn paused: World Congress session open, vote required. "
+                f"{note}Read get_world_congress, call queue_wc_votes, then end_turn() again."
+            ), False
     if result == "WC_SPECIAL_SESSION":
         agenda = await _special_session_message(gs)
         return (
@@ -174,6 +303,8 @@ async def _world_congress_gate(gs: GameState) -> str | None:
     # vote already cast this turn (e.g. end_turn paused afterwards).
     handler_lines = await gs.conn.execute_write(WC_HANDLER_CHECK_LUA)
     handler_set = any("HANDLER_SET" in l for l in handler_lines)
+    if not handler_set and wc_status.is_in_session:
+        return _open_session_pause(wc_status)
     if not handler_set:
         return (
             f"World Congress fires this turn ({len(agenda)} resolution(s), {wc_status.favor} favor). "
@@ -286,6 +417,47 @@ async def _stuck_reply_refusal(gs: GameState) -> str | None:
     return None
 
 
+async def _idle_slot_refusal(gs: GameState) -> str | None:
+    """Refuse while the research or civic slot is empty and the game can fill it.
+
+    A boosted tech or civic can finish and leave its slot empty with no
+    end-turn blocker, so science or culture sits idle for the turn. A failed
+    read never blocks.
+    """
+    try:
+        lines = await gs.conn.execute_write(IDLE_SLOTS_LUA)
+    except Exception:
+        log.debug("Idle research/civic check failed", exc_info=True)
+        return None
+    for line in lines or []:
+        p = line.split("|")
+        if p[0] != "IDLE" or len(p) != 5:
+            continue
+        try:
+            no_tech = int(p[1]) < 0 and p[3] == "1"
+            no_civic = int(p[2]) < 0 and p[4] == "1"
+        except ValueError:
+            return None
+        if no_tech and no_civic:
+            return (
+                "Cannot end turn: no tech is being researched and no civic is being "
+                "progressed. Choose both (get_tech_civics, then set_research for tech "
+                "and for civic), then end_turn again."
+            )
+        if no_tech:
+            return (
+                "Cannot end turn: no tech is being researched. Choose one "
+                "(get_tech_civics, then set_research), then end_turn again."
+            )
+        if no_civic:
+            return (
+                "Cannot end turn: no civic is being progressed. Choose one "
+                "(get_tech_civics, then set_research with category=civic), "
+                "then end_turn again."
+            )
+    return None
+
+
 async def _end_turn_gate(gs: GameState) -> str | None:
     """Why end_turn must not send ACTION_ENDTURN right now, or None.
 
@@ -304,7 +476,24 @@ async def _end_turn_gate(gs: GameState) -> str | None:
     blocked = await _end_turn_preflight(gs)
     if blocked:
         return f"Cannot end turn: {blocked}. Close it (or answer it), then end_turn again."
-    return None
+    return await _idle_slot_refusal(gs)
+
+
+async def _read_unit_ids(gs: GameState) -> set[int]:
+    """Our unit ids, read just before ACTION_ENDTURN for skip_remaining_units.
+
+    Read before the request, so units the turn change produces are new on the
+    next turn. A failed read gives an empty set, which turns that check off
+    once the turn advances.
+    """
+    try:
+        units = lq.parse_our_units(
+            await gs.conn.execute_write(lq.build_our_units_list())
+        )
+    except Exception:
+        log.debug("Unit id snapshot failed", exc_info=True)
+        return set()
+    return {u.unit_id for u in units}
 
 
 async def _end_turn_request_dropped(gs: GameState, turn_before: int | None) -> bool:
@@ -1478,9 +1667,13 @@ async def execute_end_turn(gs: GameState) -> str:
         refused = await _end_turn_gate(gs)
         if refused:
             return refused
+        unit_ids = await _read_unit_ids(gs)
         await gs.conn.execute_write(lua)
         gs._pending_end_turn = True
         gs._pending_end_turn_from = turn_before
+        # Staged, not applied: a later call may see the advance (see the
+        # advance point below), and a dropped request must not commit it.
+        gs._pending_unit_ids = unit_ids
         sent_now = True
 
     # Poll for turn advancement using GameCore-only queries.
@@ -1503,21 +1696,28 @@ async def execute_end_turn(gs: GameState) -> str:
             advanced = True
             break
 
+    wc_stall: dict = {}
     if not advanced and sent_now and await _end_turn_request_dropped(gs, turn_before):
         # A special session holds the turn open; the request is still in flight.
         agenda = await _special_session_message(gs)
         if agenda:
             return agenda
-        gs._pending_end_turn = False
-        gs._pending_end_turn_from = None
-        blocker = await _first_blocker_hint(gs)
-        return (
-            "End turn request was not accepted by the game (still our turn and no "
-            "other player is taking theirs)."
-            f"{blocker} Something on screen may be blocking it, "
-            "e.g. a leader, deal or popup screen; check get_pending_diplomacy / "
-            "dismiss_popup, then end_turn again."
-        )
+        # So does a regular session our votes did not resolve
+        stalled = await _stalled_session_message(gs, wc_stall)
+        if stalled:
+            return stalled
+        if not wc_stall.get("resumed"):
+            gs._pending_end_turn = False
+            gs._pending_end_turn_from = None
+            gs._pending_unit_ids = None
+            blocker = await _first_blocker_hint(gs)
+            return (
+                "End turn request was not accepted by the game (still our turn and no "
+                "other player is taking theirs)."
+                f"{blocker} Something on screen may be blocking it, "
+                "e.g. a leader, deal or popup screen; check get_pending_diplomacy / "
+                "dismiss_popup, then end_turn again."
+            )
 
     # Phase 2: Slow polling (5 min) — AI can take 1-5 min on large maps,
     # especially during wars with many units. GameCore-only queries.
@@ -1575,6 +1775,9 @@ async def execute_end_turn(gs: GameState) -> str:
             agenda = await _poll_special_session(gs, special_state, cumulative_wait)
             if agenda:
                 return agenda
+            stalled = await _poll_wc_stall(gs, wc_stall, cumulative_wait)
+            if stalled:
+                return stalled
             # Check for game-over during longer polling intervals.
             # An opponent victory (Science, Culture, etc.) fires during
             # their turn — without this we'd wait the full 9-min timeout.
@@ -1629,6 +1832,9 @@ async def execute_end_turn(gs: GameState) -> str:
         agenda = await _special_session_message(gs)
         if agenda:
             return agenda
+        stalled = await _stalled_session_message(gs, wc_stall)
+        if stalled:
+            return stalled
 
     if not advanced:
         # Check for AI diplomatic proposals (reuses the same helper
@@ -1775,6 +1981,9 @@ async def execute_end_turn(gs: GameState) -> str:
     # Turn advanced — clear the pending flag
     gs._pending_end_turn = False
     gs._pending_end_turn_from = None
+    if gs._pending_unit_ids is not None:
+        gs._known_unit_ids = gs._pending_unit_ids or None
+        gs._pending_unit_ids = None
 
     # Turn regression detection — catch accidental wrong-save loads
     if turn_after is not None and gs._high_water_turn > 0:

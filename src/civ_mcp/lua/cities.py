@@ -332,7 +332,8 @@ for unit in GameInfo.Units() do
             local canStart = CityManager.CanStartOperation(pCity, CityOperationTypes.BUILD, unitCheck, true)
             if canStart then
                 local t = bq:GetTurnsLeft(unit.Hash)
-                local gc = getGoldCost(unit.Hash, true)
+                local gc = -1
+                if unit.PurchaseYield == "YIELD_GOLD" then gc = getGoldCost(unit.Hash, true) end
                 local adjCost = unit.Cost
                 pcall(function() local c = bq:GetProductionCost(unit.Hash); if c > 0 then adjCost = math.floor(c) end end)
                 print("UNIT|" .. unit.UnitType .. "|" .. adjCost .. "|" .. t .. "|" .. gc)
@@ -350,7 +351,7 @@ for bldg in GameInfo.Buildings() do
         if canStart then
             local t = bq:GetTurnsLeft(bldg.Hash)
             local gc = -1
-            if not bldg.IsWonder then
+            if not bldg.IsWonder and bldg.PurchaseYield == "YIELD_GOLD" then
                 gc = getGoldCost(bldg.Hash, false)
             end
             local adjCost = bldg.Cost
@@ -571,7 +572,11 @@ print("{SENTINEL}")
 def build_purchase_item(
     city_id: int, item_type: str, item_name: str, yield_type: str = "YIELD_GOLD"
 ) -> str:
-    """Purchase a unit or building with gold/faith via CityManager.RequestCommand (InGame context)."""
+    """Purchase a unit or building with gold/faith via CityManager.RequestCommand (InGame context).
+
+    The engine's CanStartCommand accepts some items the production panel never
+    offers (Walls for gold), so the panel's offer rule is checked first.
+    """
     lua_ident(item_name, "item_name")
     lua_ident(yield_type, "yield_type")
     itype = item_type.upper()
@@ -581,12 +586,41 @@ def build_purchase_item(
         return _bail(
             f"ERR:INVALID_TYPE|Can only purchase UNIT or BUILDING, got {item_type}"
         )
+    if yield_type not in ("YIELD_GOLD", "YIELD_FAITH"):
+        return _bail(
+            f"ERR:INVALID_YIELD|Can only purchase with YIELD_GOLD or YIELD_FAITH, got {yield_type}"
+        )
+    word = "faith" if yield_type == "YIELD_FAITH" else "gold"
+    # Offer rule from ProductionPanel.lua (ComposeUnitForPurchase, ComposeBldgForPurchase,
+    # ComposeDistrictForPurchase). Projects have no PurchaseYield and the panel never sells them.
+    if itype == "DISTRICT":
+        offered = "true"
+    elif yield_type == "YIELD_FAITH":
+        faith_flag = {
+            "UNIT": "IsUnitFaithPurchaseEnabled",
+            "BUILDING": "IsBuildingFaithPurchaseEnabled",
+        }.get(itype)
+        extra = f" or cityGold:{faith_flag}(item.Hash)" if faith_flag else ""
+        offered = f'item.PurchaseYield == "YIELD_FAITH"{extra}'
+    else:
+        offered = 'item.PurchaseYield == "YIELD_GOLD"'
     return f"""
 {_lua_get_city(city_id)}
 local item = GameInfo.{table_name}["{item_name}"]
 if item == nil then {_bail(f"ERR:ITEM_NOT_FOUND|{item_name}")} end
 local yieldRow = GameInfo.Yields["{yield_type}"]
 if yieldRow == nil then {_bail(f"ERR:YIELD_NOT_FOUND|{yield_type}")} end
+local cityGold = pCity:GetGold()
+if not ({offered}) then
+    {_bail(f"ERR:CANNOT_PURCHASE|{item_name} can't be bought with {word} (the game only allows production)")}
+end
+-- The panel's first gate (is it offered at all in this city), with the same parameters it uses
+local tGate = {{}}
+tGate[CityCommandTypes.{param_key}] = item.Hash
+tGate[CityCommandTypes.PARAM_YIELD_TYPE] = yieldRow.Index
+if not CityManager.CanStartCommand(pCity, CityCommandTypes.PURCHASE, true, tGate, false) then
+    {_bail(f"ERR:CANNOT_PURCHASE|{item_name} is not offered for purchase in this city")}
+end
 local tParams = {{}}
 tParams[CityCommandTypes.{param_key}] = item.Hash
 tParams[CityCommandTypes.PARAM_YIELD_TYPE] = yieldRow.Index

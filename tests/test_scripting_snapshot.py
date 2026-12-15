@@ -4,7 +4,9 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+from civ_mcp.lua import map as lq_map
 from civ_mcp.lua import models as lq
+from civ_mcp.lua import units as lq_units
 from civ_mcp.scripting import snapshot as sn
 
 
@@ -260,40 +262,86 @@ def test_missing_overview_research_is_not_a_tripwire():
     assert sn.build_report(cur, None, None)["tripwires"] == []
 
 
-def _era(cur, score, dark, left):
-    cur["overview"].update(era_score=score, era_dark_threshold=dark, era_turns_left=left)
+def _era(cur, score, dark, left, lo=None, hi=None):
+    cur["overview"].update(
+        era_score=score, era_dark_threshold=dark, era_turns_left=left,
+        era_min_turns_left=lo, era_max_turns_left=hi,
+    )
     return sn.build_report(cur, None, None)
 
 
-def test_era_dark_risk_tripwire():
+def _era_wires(rep):
+    return [w for w in rep["tripwires"] if w["kind"] == "ERA_DARK_RISK"]
+
+
+def test_era_dark_risk_countdown_message():
     rep = _era(_snap(), 161, 166, 8)
-    wires = [w for w in rep["tripwires"] if w["kind"] == "ERA_DARK_RISK"]
-    assert [w["msg"] for w in wires] == [
-        "161 era score, 5 short of 166 (avoid Dark Age), era ends in 8 turns"
-    ]
+    wires = _era_wires(rep)
+    assert len(wires) == 1
+    assert wires[0]["msg"].startswith(
+        "161 era score, 5 short of 166 (avoid Dark Age), era ends in 8 turns. Cheap moments: "
+    )
+    assert "clear a barb camp +2/+3" in wires[0]["msg"] and "meet a civ +1" in wires[0]["msg"]
     text = sn.render(rep)
     assert text.splitlines()[1].startswith("!! ERA_DARK_RISK")
-    assert "ends in 8 turns" in text
+    assert "| ends in 8 turns" in text
     assert rep["overview"]["era_turns_left"] == 8
+    assert "era ends in 1 turn." in _era_wires(_era(_snap(), 160, 166, 1))[0]["msg"]
 
 
-def test_era_dark_risk_not_raised_when_safe_far_or_unknown():
-    for score, dark, left in (
-        (166, 166, 8),  # at the threshold
-        (170, 166, 3),  # above it
-        (161, 166, 11),  # era ends in more than 10 turns
-        (161, 166, 10),  # boundary is inclusive: handled below
-        (161, 166, 0),  # countdown not started / unknown
-        (0, 0, 5),  # ruleset without era scores
+def test_era_dark_risk_window_message():
+    wires = _era_wires(_era(_snap(), 161, 166, 0, lo=7, hi=27))
+    assert len(wires) == 1
+    assert "(avoid Dark Age), era ends in 7-27 turns. Cheap moments: " in wires[0]["msg"]
+    assert "era ends in 5 turns" in _era_wires(_era(_snap(), 161, 166, 0, lo=5, hi=5))[0]["msg"]
+    assert "era ends in 0+ turns" in _era_wires(_era(_snap(), 161, 166, 0, lo=0, hi=None))[0]["msg"]
+
+
+def test_era_dark_risk_gating():
+    for score, dark, left, lo, hi, fires in (
+        (161, 166, 0, 25, 45, False),  # window far away, no countdown: too early
+        (161, 166, 0, 11, 45, False),
+        (161, 166, 0, 10, 45, True),  # earliest end within 10 turns
+        (161, 166, 0, 0, 20, True),  # earliest end already passed
+        (161, 166, 8, 25, 45, True),  # countdown running and short
+        (161, 166, 11, 25, 45, False),  # countdown running but long
+        (161, 166, 0, None, None, False),  # no window data
+        (161, 166, None, None, None, False),
+        (166, 166, 3, 0, 5, False),  # at the threshold
+        (170, 166, 3, 0, 5, False),  # above it
+        (0, 0, 5, 0, 5, False),  # ruleset without era scores
     ):
-        kinds = [w["kind"] for w in _era(_snap(), score, dark, left)["tripwires"]]
-        assert ("ERA_DARK_RISK" in kinds) == (left == 10 and score == 161), (score, dark, left)
-    assert "ends in" not in sn.render(_era(_snap(), 161, 166, 0))
+        got = bool(_era_wires(_era(_snap(), score, dark, left, lo, hi)))
+        assert got == fires, (score, dark, left, lo, hi)
 
 
-def test_era_dark_risk_last_turn_message():
-    msg = [w for w in _era(_snap(), 160, 166, 1)["tripwires"] if w["kind"] == "ERA_DARK_RISK"][0]["msg"]
-    assert msg.endswith("era ends in 1 turn")
+def test_render_era_window_in_header():
+    rep = _era(_snap(turn=142), 134, 156, 0, lo=25, hi=45)
+    text = sn.render(rep)
+    assert "(dark<156, golden>=22, ends T167-T187)" in text
+    assert "ends in" not in text
+    assert "ends T" not in sn.render(_era(_snap(), 134, 156, 0))
+    assert "golden>=22, ends T15)" in sn.render(_era(_snap(turn=10), 134, 156, 0, lo=5, hi=5))
+
+
+def test_parse_overview_era_window():
+    from civ_mcp.lua.overview import parse_overview_response
+
+    head = "42|0|Rome|Trajan|500.0|30.0|25.5|18.5|12.5|Pottery|Craftsmanship|2|1|100|45|5|10|35.5|5.5"
+
+    def era(*fields):
+        return parse_overview_response([head, "ERA|Renaissance Era|134|156|170|" + "|".join(fields)])
+
+    ov = era("0", "25", "45")
+    assert (ov.era_turns_left, ov.era_min_turns_left, ov.era_max_turns_left) == (0, 25, 45)
+    ov = era("0", "", "")
+    assert ov.era_min_turns_left is None and ov.era_max_turns_left is None
+    ov = parse_overview_response([head, "ERA|Renaissance Era|134|156|170|3"])
+    assert ov.era_turns_left == 3 and ov.era_min_turns_left is None
+    from civ_mcp.lua.overview import build_overview_query
+
+    code = build_overview_query()
+    assert "GetCurrentEraMinimumEndTurn" in code and "GetCurrentEraMaximumEndTurn" in code
 
 
 def test_capture_reads_space_race_and_survives_failure():
@@ -351,3 +399,260 @@ def test_prev_two_turns_back_and_end_turn_text():
     assert sn.build_report(_snap(turn=8), prev, None)["diff_since_turn"] is None
     one = sn.build_report(_snap(turn=9), prev, None)
     assert one["diff_since_turn"] == 8
+
+
+# --- new tripwires: huts, pins, cavalry, new units, idle builders ---------
+
+
+def _typed(uid, x, y, utype, cs=20, charges=0, moves=2, name=None):
+    return lq.UnitInfo(
+        unit_id=uid, unit_index=uid % 65536, name=name or utype, unit_type=utype,
+        x=x, y=y, moves_remaining=moves, max_moves=2, health=100, max_health=100,
+        combat_strength=cs, build_charges=charges,
+    )
+
+
+def _writes(gs, **by_marker):
+    """Route execute_write by a marker found in the Lua code."""
+
+    async def write(code, timeout=5.0):
+        for marker, lines in by_marker.items():
+            if marker in code:
+                return lines
+        return gs.conn.space
+
+    gs.conn.execute_write = write
+
+
+def test_parse_unit_classes():
+    out = lq_units.parse_unit_classes(
+        [
+            "UCLASS|UNIT_HORSEMAN|PROMOTION_CLASS_LIGHT_CAVALRY",
+            "UCLASS|UNIT_KNIGHT|PROMOTION_CLASS_HEAVY_CAVALRY",
+            "UCLASS|UNIT_SPEARMAN|PROMOTION_CLASS_ANTI_CAVALRY",
+            "UCLASS|UNIT_BUILDER|BUILDER",
+            "UCLASS|UNIT_X|PROMOTION_CLASS_OTHER",
+            "junk",
+        ]
+    )
+    assert out == {
+        "cavalry": ["UNIT_HORSEMAN", "UNIT_KNIGHT"],
+        "anti_cavalry": ["UNIT_SPEARMAN"],
+        "builder": ["UNIT_BUILDER"],
+    }
+    code = lq_units.build_unit_class_query()
+    assert "PROMOTION_CLASS_ANTI_CAVALRY" in code and "BuildCharges" in code
+
+
+def test_parse_huts_and_pins():
+    huts = lq_map.parse_huts(
+        [
+            "HUT|5|6|65536|UNIT_SCOUT|2|65536|UNIT_SCOUT|2",
+            "HUT|9|9|65537|UNIT_WARRIOR|7|||",
+            "HUT|bad",
+            "HUT|a|b|1|X|1|||",
+        ]
+    )
+    assert huts[0] == {
+        "x": 5, "y": 6, "unit_id": 65536, "unit_type": "UNIT_SCOUT", "distance": 2,
+        "scout_id": 65536, "scout_type": "UNIT_SCOUT", "scout_distance": 2,
+    }
+    assert huts[1]["scout_id"] is None and huts[1]["distance"] == 7 and len(huts) == 2
+    pins = lq_map.parse_pins(
+        ["PIN|3|4|ICON_MAP_PIN_STRENGTH|Settle here", "PIN|1|2|ICON_X|odd|name", "PIN|x|1|i|n", "junk"]
+    )
+    assert pins == [
+        {"x": 3, "y": 4, "icon": "ICON_MAP_PIN_STRENGTH", "name": "Settle here"},
+        {"x": 1, "y": 2, "icon": "ICON_X", "name": "odd|name"},
+    ]
+    assert len(lq_map.parse_pins(["PIN|1|1|i|" + "n" * 200])[0]["name"]) == 60
+    hq, pq = lq_map.build_huts_query(), lq_map.build_pins_query()
+    assert "IMPROVEMENT_GOODY_HUT" in hq and "IsRevealed" in hq
+    assert "pairs(pins)" in pq and 'gsub("|", "/")' in pq and "#pins" not in pq
+
+
+def test_capture_reads_classes_huts_pins_and_survives_failures():
+    gs = FakeGS([_unit(65536, 5, 5)], [_city(1, "Rome", 4, 4)], [], [], [])
+    _writes(
+        gs,
+        UCLASS=["UCLASS|UNIT_BUILDER|BUILDER", "UCLASS|UNIT_HORSEMAN|PROMOTION_CLASS_LIGHT_CAVALRY"],
+        IMPROVEMENT_GOODY_HUT=["HUT|7|7|65536|UNIT_WARRIOR|2|||"],
+        GetMapPins=["PIN|2|3|ICON_A|camp"],
+    )
+    snap = asyncio.run(sn.capture(gs))
+    json.dumps(snap)
+    assert snap["unit_classes"]["builder"] == ["UNIT_BUILDER"]
+    assert snap["huts"][0]["distance"] == 2 and snap["pins"] == [
+        {"x": 2, "y": 3, "icon": "ICON_A", "name": "camp"}
+    ]
+    assert snap["turn_start"] is None  # first capture of the turn is the baseline
+
+    async def boom(code, timeout=5.0):
+        raise RuntimeError("lua down")
+
+    gs.conn.execute_write = boom
+    snap = asyncio.run(sn.capture(gs))
+    assert snap["huts"] == [] and snap["pins"] == []
+    for what in ("unit_classes:", "huts:", "pins:"):
+        assert any(e.startswith(what) for e in snap["errors"]), what
+
+
+def test_capture_turn_start_baseline_is_first_capture_of_the_turn():
+    gs = FakeGS([_typed(65536, 5, 5, "UNIT_BUILDER", cs=0, charges=3)], [_city(1, "Rome", 4, 4)], [], [], [])
+    first = asyncio.run(sn.capture(gs))
+    assert first["turn_start"] is None
+    second = asyncio.run(sn.capture(gs))
+    assert second["turn_start"] == {
+        "turn": 10,
+        "builders": [
+            {"unit_id": 65536, "unit_type": "UNIT_BUILDER", "x": 5, "y": 5, "build_charges": 3}
+        ],
+    }
+    gs._a[0][0].x = 6  # moved later in the turn; baseline stays the first capture
+    assert asyncio.run(sn.capture(gs))["turn_start"]["builders"][0]["x"] == 5
+    gs.turn = 11
+    assert asyncio.run(sn.capture(gs))["turn_start"] is None
+
+
+def _wires(rep, kind):
+    return [w for w in rep["tripwires"] if w["kind"] == kind]
+
+
+def test_idle_builder_wire():
+    start = {
+        "turn": 9,
+        "builders": [
+            {"unit_id": 65536, "unit_type": "UNIT_BUILDER", "x": 5, "y": 5, "build_charges": 3},
+            {"unit_id": 65537, "unit_type": "UNIT_BUILDER", "x": 6, "y": 6, "build_charges": 3},
+            {"unit_id": 65538, "unit_type": "UNIT_MILITARY_ENGINEER", "x": 7, "y": 7, "build_charges": 2},
+            {"unit_id": 65539, "unit_type": "UNIT_BUILDER", "x": 8, "y": 8, "build_charges": 1},
+            {"unit_id": 65540, "unit_type": "UNIT_MILITARY_ENGINEER", "x": 3, "y": 3, "build_charges": 2},
+        ],
+    }
+    prev = _snap(
+        turn=9,
+        units=[
+            _typed(65536, 5, 5, "UNIT_BUILDER", cs=0, charges=3),  # idle
+            _typed(65537, 7, 6, "UNIT_BUILDER", cs=0, charges=3),  # moved
+            _typed(65538, 7, 7, "UNIT_MILITARY_ENGINEER", cs=0, charges=1),  # used a charge
+            _typed(65540, 3, 3, "UNIT_MILITARY_ENGINEER", cs=0, charges=2),  # railroad: not flagged
+        ],  # 65539 is gone
+    )
+    prev["turn_start"] = start
+    cur = _snap(turn=10, units=[_typed(65536, 5, 5, "UNIT_BUILDER", cs=0, charges=3)])
+    w = _wires(sn.build_report(cur, prev, None), "IDLE_BUILDER")
+    assert len(w) == 1 and (w[0]["x"], w[0]["y"]) == (5, 5)
+    assert w[0]["units"] == [
+        {"unit_id": 65536, "unit_type": "UNIT_BUILDER", "x": 5, "y": 5, "charges": 3}
+    ]
+    assert "1 builder did nothing" in w[0]["msg"] and "#65536" in w[0]["msg"]
+    # no baseline, or a baseline from another turn: no wire
+    prev["turn_start"] = None
+    assert not _wires(sn.build_report(cur, prev, None), "IDLE_BUILDER")
+    prev["turn_start"] = {**start, "turn": 8}
+    assert not _wires(sn.build_report(cur, prev, None), "IDLE_BUILDER")
+    # no prev at all
+    assert not _wires(sn.build_report(cur, None, None), "IDLE_BUILDER")
+
+
+def test_new_unit_wire_lists_military_only():
+    prev = _snap(turn=9, units=[_typed(65536, 5, 5, "UNIT_WARRIOR")])
+    cur = _snap(
+        turn=10,
+        units=[
+            _typed(65536, 5, 5, "UNIT_WARRIOR"),
+            _typed(65540, 4, 4, "UNIT_ARCHER", name="Archer"),
+            _typed(65541, 4, 5, "UNIT_BUILDER", cs=0),
+        ],
+    )
+    w = _wires(sn.build_report(cur, prev, None), "NEW_UNIT")
+    assert len(w) == 1 and (w[0]["x"], w[0]["y"]) == (4, 4)
+    assert w[0]["units"] == [{"unit_id": 65540, "unit_type": "UNIT_ARCHER", "x": 4, "y": 4}]
+    assert "Archer #65540" in w[0]["msg"] and "65541" not in w[0]["msg"]
+    assert not _wires(sn.build_report(cur, None, None), "NEW_UNIT")
+    same = _snap(turn=10, units=[_typed(65536, 5, 5, "UNIT_WARRIOR")])
+    assert not _wires(sn.build_report(same, prev, None), "NEW_UNIT")
+
+
+CLASSES = {
+    "cavalry": ["UNIT_HORSEMAN"],
+    "anti_cavalry": ["UNIT_SPEARMAN"],
+    "builder": [],
+}
+
+
+def test_cavalry_exposed_wire():
+    cur = _snap(
+        units=[
+            _typed(65536, 5, 5, "UNIT_HORSEMAN", name="Horseman"),
+            _typed(65537, 6, 6, "UNIT_HORSEMAN", name="Horseman"),
+            _typed(65538, 7, 7, "UNIT_WARRIOR"),
+        ],
+        threats=[_threat(7, 8, 8), _threat(8, 9, 9, owner=1, name="Civ1")],
+        civs=[_civ(1, war=False)],
+        dist={
+            "city_threat": [],
+            "unit_threat": [
+                [65536, "63:7", 2],  # barb spearman, in range
+                [65537, "63:7", 3],  # too far
+                [65538, "63:7", 1],  # not cavalry
+                [65537, "1:8", 1],  # spearman of a peaceful civ
+            ],
+        },
+    )
+    cur["unit_classes"] = CLASSES
+    w = _wires(sn.build_report(cur, None, None), "CAVALRY_EXPOSED")
+    assert len(w) == 1 and w[0]["unit_id"] == 65536 and w[0]["distance"] == 2
+    assert (w[0]["x"], w[0]["y"]) == (5, 5) and "UNIT_SPEARMAN" in w[0]["msg"]
+    # at war with that civ: now the second horseman is exposed too
+    cur["civs"] = [dict(c, is_at_war=True) for c in cur["civs"]]
+    assert cur["civs"]
+    ids = {x["unit_id"] for x in _wires(sn.build_report(cur, None, None), "CAVALRY_EXPOSED")}
+    assert ids == {65536, 65537}
+    # without class data nothing fires
+    cur["unit_classes"] = {}
+    assert not _wires(sn.build_report(cur, None, None), "CAVALRY_EXPOSED")
+
+
+def test_goody_hut_wire_and_render_lines():
+    cur = _snap()
+    cur["huts"] = [
+        {"x": 7, "y": 7, "unit_id": 65536, "unit_type": "UNIT_SCOUT", "distance": 3,
+         "scout_id": 65536, "scout_type": "UNIT_SCOUT", "scout_distance": 3},
+        {"x": 9, "y": 9, "unit_id": 65537, "unit_type": "UNIT_WARRIOR", "distance": 6,
+         "scout_id": None, "scout_type": None, "scout_distance": None},
+    ]
+    cur["pins"] = [{"x": 3, "y": 4, "icon": "ICON_MAP_PIN_STRENGTH", "name": "Settle here"}]
+    rep = sn.build_report(cur, None, None)
+    w = _wires(rep, "GOODY_HUT")
+    assert len(w) == 1 and (w[0]["x"], w[0]["y"]) == (7, 7) and w[0]["distance"] == 3
+    assert "scout UNIT_SCOUT #65536 3 away" in w[0]["msg"]
+    text = sn.render(rep)
+    assert "!! GOODY_HUT:" in text
+    assert "Huts: (7,7) SCOUT #65536 3, scout #65536 3; (9,9) WARRIOR #65537 6" in text
+    assert "Pins: (3,4) Settle here" in text
+    assert rep["huts"] == cur["huts"] and rep["pins"] == cur["pins"]
+    assert "Huts:" not in sn.render(sn.build_report(_snap(), None, None))
+
+
+def test_report_carries_unit_classes_for_idle_builders_helper():
+    from civ_mcp.scripting import helpers
+
+    cur = _snap(units=[_typed(65536, 5, 5, "UNIT_MODDED_BUILDER", cs=0, charges=2)])
+    cur["unit_classes"] = {"cavalry": [], "anti_cavalry": [], "builder": ["UNIT_MODDED_BUILDER"]}
+    rep = sn.build_report(cur, None, None)
+    assert rep["unit_classes"]["builder"] == ["UNIT_MODDED_BUILDER"]
+    cur["units"][0]["moves_remaining"] = 2
+    assert len(helpers.idle_builders(cur)) == 1
+    rep_units = [dict(u, charges=u["build_charges"], moves=2) for u in cur["units"]]
+    assert len(helpers.idle_builders({"units": rep_units, "unit_classes": rep["unit_classes"]})) == 1
+
+
+def test_game_state_clears_turn_start_baseline_on_forget_turn_state():
+    from civ_mcp.game_state import GameState
+
+    gs = GameState(object())
+    assert gs._snapshot_turn_start is None
+    gs._snapshot_turn_start = {"turn": 5, "builders": []}
+    gs.forget_turn_state()
+    assert gs._snapshot_turn_start is None

@@ -1,4 +1,4 @@
-"""Religion domain — Lua builders and parsers."""
+"""Religion domain: Lua builders and parsers."""
 
 from __future__ import annotations
 
@@ -223,11 +223,13 @@ print("{SENTINEL}")
 """
 
 
-def build_spread_religion(unit_index: int) -> str:
+def build_spread_religion(unit_index: int, allow_last: bool = False) -> str:
     """Spread religion at the current tile (InGame context).
 
-    Works for Missionaries and Apostles. Consumes a spread charge.
+    Works for Missionaries and Apostles. Consumes a spread charge. An Apostle's
+    last charge is kept unless allow_last, since theological combat needs the unit.
     """
+    allow_last_lua = "true" if allow_last else "false"
     return f"""
 {_lua_get_unit(unit_index)}
 local ux, uy = unit:GetX(), unit:GetY()
@@ -237,8 +239,11 @@ local charges = unit:GetSpreadCharges()
 if charges <= 0 then
     {_bail_lua('"ERR:NO_CHARGES|" .. uName .. " has no spread charges remaining"')}
 end
+if uName == "UNIT_APOSTLE" and charges == 1 and not {allow_last_lua} then
+    {_bail("ERR:LAST_CHARGE|Apostle has 1 spread charge left; spreading uses it up (it can still do theological combat). Pass allow_last=true to spend it.")}
+end
 if unit:GetMovesRemaining() <= 0 then
-    {_bail_lua('"ERR:NO_MOVES|" .. uName .. " has no moves remaining — wait until next turn"')}
+    {_bail_lua('"ERR:NO_MOVES|" .. uName .. " has no moves remaining; wait until next turn"')}
 end
 local opRow = GameInfo.UnitOperations["UNITOPERATION_SPREAD_RELIGION"]
 if not opRow then {_bail("ERR:CANNOT_SPREAD|UNITOPERATION_SPREAD_RELIGION not found in GameInfo")} end
@@ -249,9 +254,11 @@ local canStart = UnitManager.CanStartOperation(unit, opRow.Hash, nil, params, tr
 if not canStart then
     {_bail_lua('"ERR:CANNOT_SPREAD|Cannot spread religion here (" .. ux .. "," .. uy .. "). Must be in or adjacent to a city with a different majority religion."')}
 end
+-- Read the name first: a spent last charge can remove the unit
+local uLabel = Locale.Lookup(unit:GetName())
 UnitManager.RequestOperation(unit, opRow.Hash, params)
-local newCharges = unit:GetSpreadCharges()
-print("OK:RELIGION_SPREAD|" .. Locale.Lookup(unit:GetName()) .. " spread religion at " .. ux .. "," .. uy .. " (charges remaining: " .. newCharges .. ")")
+-- Readback can lag the spread, so report from the pre-spread count
+print("OK:RELIGION_SPREAD|" .. uLabel .. " spread religion at " .. ux .. "," .. uy .. " (charges remaining: " .. (charges - 1) .. ")")
 print("{SENTINEL}")
 """
 

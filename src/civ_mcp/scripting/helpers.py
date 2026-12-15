@@ -118,6 +118,38 @@ def wounded_exposed(report: Any) -> list:
     return [w for w in (_get(report, "tripwires") or []) if _get(w, "kind") == "WOUNDED_EXPOSED"]
 
 
+# Fallback when a snapshot has no unit class data; the snapshot adds every
+# unit type whose Units row has BuildCharges > 0.
+BUILDER_TYPES = frozenset({"UNIT_BUILDER", "UNIT_MILITARY_ENGINEER"})
+
+
+def cavalry_exposed(report: Any) -> list:
+    """CAVALRY_EXPOSED tripwires: our cavalry within 2 tiles of a hostile anti-cavalry unit."""
+    return [w for w in (_get(report, "tripwires") or []) if _get(w, "kind") == "CAVALRY_EXPOSED"]
+
+
+def idle_builders(src: Any, builder_types: Iterable[str] | None = None) -> list:
+    """Our builders with charges and moves left (still able to act this turn).
+
+    ``src`` is a list of unit rows (snapshot, report or UnitInfo) or a
+    snapshot/report dict holding ``units``. A snapshot's own ``unit_classes``
+    builder types are added to ``BUILDER_TYPES`` unless ``builder_types`` is given.
+    """
+    if isinstance(src, dict):
+        units = src.get("units") or []
+        extra = (src.get("unit_classes") or {}).get("builder") or []
+    else:
+        units, extra = src or [], []
+    types = set(builder_types) if builder_types is not None else set(BUILDER_TYPES) | set(extra)
+    out = []
+    for u in units:
+        charges = _get(u, "build_charges", _get(u, "charges", 0)) or 0
+        moves = _get(u, "moves_remaining", _get(u, "moves", 0)) or 0
+        if _get(u, "unit_type") in types and charges > 0 and moves > 0:
+            out.append(u)
+    return out
+
+
 def siege_ring_gaps(civ: Any, cx: int, cy: int) -> list[tuple[int, int]]:
     """Ring tiles neither occupied by our military nor next to one of our ZoC units.
 

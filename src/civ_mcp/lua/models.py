@@ -184,6 +184,8 @@ class GameOverview:
     era_dark_threshold: int = 0
     era_golden_threshold: int = 0
     era_turns_left: int = 0  # turns until the era ends as the UI shows it; 0 = unknown
+    era_min_turns_left: int | None = None  # earliest possible era end; None = unknown
+    era_max_turns_left: int | None = None  # latest possible era end; None = unknown
     max_turns: int = 0  # 0 = unlimited / not set
     difficulty: str = ""  # e.g. "King", "Emperor"
     # Gold breakdown
@@ -1314,6 +1316,7 @@ class WorldCongressStatus:
     proposals: list[CongressProposal]
     special_session: bool = False  # stage 2: emergency proposals
     session_blocked: bool = False  # the session end-turn blocker is still up
+    rival_favor: list[tuple[str, int]] = field(default_factory=list)  # (civ, favor) of met major rivals
 
 
 # --- Scattered dataclasses (originally defined mid-file near their builders) ---
@@ -1381,7 +1384,7 @@ class ReligionStatus:
 
 @dataclass
 class BuilderTask:
-    priority: str  # "urgent", "high", "normal", "flooded", "submerged", "archaeology"
+    priority: str  # "urgent", "high", "normal", "amenity" (luxuries first), "flooded", "submerged", "archaeology"
     x: int
     y: int
     improvement: str  # e.g. "IMPROVEMENT_MINE"

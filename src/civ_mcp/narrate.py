@@ -270,6 +270,7 @@ def narrate_builder_tasks(
 
     # Group by priority
     by_priority: dict[str, list[lq.BuilderTask]] = {
+        "amenity": [],
         "urgent": [],
         "high": [],
         "normal": [],
@@ -277,7 +278,13 @@ def narrate_builder_tasks(
     for t in tasks:
         by_priority.setdefault(t.priority, []).append(t)
 
-    for pri, label in [("urgent", "URGENT"), ("high", "HIGH"), ("normal", "NORMAL")]:
+    groups = [
+        ("amenity", "LUXURIES FIRST (amenities short in several cities)"),
+        ("urgent", "URGENT"),
+        ("high", "HIGH"),
+        ("normal", "NORMAL"),
+    ]
+    for pri, label in groups:
         group = by_priority.get(pri, [])
         if not group:
             continue
@@ -1863,10 +1870,53 @@ def _wc_cost_line(status: lq.WorldCongressStatus) -> str:
     entries = []
     for i, c in enumerate(costs):
         n = i + 1  # costs[i] is the cumulative cost of n votes
+        if n > 1 and _wc_vote_cost(status, n) is None:
+            break  # padding or past the cap: not sold
         entries.append("1 vote=free" if n == 1 and c == 0 else f"{n} votes={c}")
         if c > status.favor:
             break  # stop showing costs we can't afford
     return f"Favor: {status.favor} | Vote costs (cumulative): {', '.join(entries)}"
+
+
+def _wc_vote_cost(status: lq.WorldCongressStatus, n: int) -> int | None:
+    """Favor for n total votes, or None when the congress doesn't sell that many.
+
+    Like the vote caster: a missing entry is unaffordable. The WC query pads
+    missing entries with 0, so a 0 past the free vote counts as missing too.
+    """
+    if n < 2:
+        return 0
+    if n > status.max_votes or n - 1 >= len(status.favor_costs):
+        return None
+    cost = status.favor_costs[n - 1]
+    return cost if cost > 0 else None
+
+
+def _wc_max_votes(status: lq.WorldCongressStatus, favor: int) -> int:
+    """Most votes a favor balance buys; sizing stops at the first missing or unaffordable vote."""
+    votes = 1
+    for n in range(2, status.max_votes + 1):
+        cost = _wc_vote_cost(status, n)
+        if cost is None or cost > favor:
+            break
+        votes = n
+    return votes
+
+
+def _wc_rival_line(status: lq.WorldCongressStatus) -> str | None:
+    """Each met rival's max votes, and the count that beats the strongest of them."""
+    if not status.rival_favor or len(status.favor_costs) < 2:
+        return None
+    maxes = [(name, favor, _wc_max_votes(status, favor)) for name, favor in status.rival_favor]
+    top = max(m for _, _, m in maxes)
+    rivals = "; ".join(f"{name} {favor} favor -> max {m} votes" for name, favor, m in maxes)
+    line = f"Rivals: {rivals}. "
+    beat = _wc_vote_cost(status, top + 1)
+    if beat is not None:
+        return line + f"To beat any single rival on a resolution: {top + 1} votes ({beat} favor)"
+    if top >= status.max_votes:
+        return line + "No vote count beats the strongest rival (they can afford the full cap)."
+    return line + f"No vote count beats the strongest rival (no vote above {top} is sold)."
 
 
 def _narrate_special_proposals(proposals: list[lq.CongressProposal]) -> list[str]:
@@ -1940,6 +1990,9 @@ def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
                 "World Congress: FIRES THIS TURN — use queue_wc_votes() before end_turn()!"
             )
         lines.append(_wc_cost_line(status))
+        rivals = None if status.special_session else _wc_rival_line(status)
+        if rivals:
+            lines.append(rivals)
     else:
         if status.turns_until_next >= 0:
             lines.append(
@@ -1971,8 +2024,9 @@ def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
                     else:
                         tgt_strs.append(t)
                 lines.append(f"  Targets: {', '.join(tgt_strs)}")
+            first = r.possible_targets[0].split(":", 1)[0] if r.possible_targets else "0"
             lines.append(
-                f'  -> queue_wc_votes(votes=\'[{{"hash": {r.resolution_hash}, "option": 1or2, "target": 0, "votes": 1}}]\')'
+                f'  -> queue_wc_votes(votes=\'[{{"hash": {r.resolution_hash}, "option": 1or2, "target": {first}, "votes": 1}}]\')'
             )
 
     if decided:
@@ -1992,7 +2046,11 @@ def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
         lines.append("The handler resolves targets at runtime during the WC session.")
         lines.append("")
         lines.append(
-            'To vote: queue_wc_votes(votes=\'[{"hash": <hash>, "option": 1or2, "target": <player_id>, "votes": N}, ...]\')'
+            'To vote: queue_wc_votes(votes=\'[{"hash": <hash>, "option": 1or2, "target": <N from [target=N]>, "votes": N}, ...]\')'
+        )
+        lines.append(
+            "target = the [target=N] number listed per resolution (a player id for "
+            "player targets, otherwise a 0-based index). An unknown target is refused."
         )
         lines.append(
             "Common hashes: Diplomatic Victory = 334823573. Use get_diplomacy for player IDs."

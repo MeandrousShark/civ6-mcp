@@ -18,7 +18,7 @@ from typing import Any
 from civ_mcp.lua.models import UNWORKABLE_PRIORITIES
 from civ_mcp.scripting import helpers
 
-PRIORITY_ORDER = {"urgent": 0, "high": 1, "normal": 2}
+PRIORITY_ORDER = {"amenity": -1, "urgent": 0, "high": 1, "normal": 2}
 DIGEST_DIPLOMACY_LINES = 40
 DEADLINE_WARN_TURNS = 10
 
@@ -523,6 +523,36 @@ def _flags(plan: Plan, turn: int) -> list[str]:
     return flags
 
 
+def _diplomacy_lines(civs: list[Any]) -> list[str]:
+    """Delegations, embassies and friendships to send, from get_diplomacy rows."""
+    out: list[str] = []
+    for c in civs:
+        if not _get(c, "has_met"):
+            continue
+        pid, name = _get(c, "player_id"), _get(c, "civ_name")
+        offered = _get(c, "available_actions") or []
+        if not (_get(c, "has_delegation") or _get(c, "has_embassy")) and not _get(c, "is_at_war"):
+            if "DIPLOMATIC_DELEGATION" in offered:
+                out.append(f"- send DIPLOMATIC_DELEGATION (25g) to {name} (player {pid})")
+            elif "RESIDENT_EMBASSY" in offered:
+                out.append(f"- send RESIDENT_EMBASSY (50g) to {name} (player {pid})")
+            else:
+                out.append(f"- {name} (player {pid}): no delegation or embassy, none offered now")
+        if _get(c, "diplomatic_state") == "FRIENDLY":
+            out.append(
+                f"- send DECLARE_FRIENDSHIP to {name} (player {pid}), unless a war target"
+            )
+    return out
+
+
+def _diplomacy_block(civ: Any) -> list[str]:
+    try:
+        lines = _diplomacy_lines(civ.q("get_diplomacy") or [])
+    except Exception as e:
+        return [f"Diplomacy: unavailable ({_head(e)})"]
+    return ["Diplomacy:"] + lines if lines else ["Diplomacy: nothing pending"]
+
+
 def review_digest(civ: Any, plan: Plan | None = None) -> str:
     ident = civ.identity()
     game_id = _get(ident, "game_id")
@@ -542,6 +572,7 @@ def review_digest(civ: Any, plan: Plan | None = None) -> str:
     )
     out.append("-- Victory progress --")
     out.append(str(civ.tool("get_victory_progress")).strip())
+    out += _diplomacy_block(civ)
     dip = [ln[:160] for ln in str(civ.tool("get_diplomacy")).splitlines() if ln.strip()]
     out.append("-- Diplomacy --")
     out += dip[:DIGEST_DIPLOMACY_LINES]

@@ -7,6 +7,7 @@ checked live by hand.
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
@@ -80,7 +81,8 @@ GameInfo = {
     },
     Improvements = {
         [1] = {ImprovementType = "IMPROVEMENT_MINE", Name = "Mine"},
-        IMPROVEMENT_MINE = {ImprovementType = "IMPROVEMENT_MINE", Name = "Mine", PrereqTech = "TECH_MINING"},
+        IMPROVEMENT_MINE = {ImprovementType = "IMPROVEMENT_MINE", Name = "Mine", PrereqTech = "TECH_MINING", Index = 1},
+        IMPROVEMENT_FARM = {ImprovementType = "IMPROVEMENT_FARM", Name = "Farm", Index = 2},
     },
     Technologies = {TECH_MINING = {Index = 3}},
     Terrains = {[0] = {TerrainType = "TERRAIN_GRASS"}},
@@ -179,6 +181,300 @@ def test_narrate_only_flooded_tasks():
     out = narrate_builder_tasks(tasks, builders)
     assert "No tiles need improvement" in out
     assert "(53,7) MINE [Brundisium]" in out
+
+
+# Extra rows and overrides for the suggestion rules below. Resource 7 is
+# unrevealed; 9 (iron) is strategic and 8 (wine) a luxury. The scan only
+# visits tiles within 3 of the test city at (0,0).
+SUGGEST_PRELUDE = """
+GameInfo.Resources[7] = {ResourceType = "RESOURCE_ALUMINUM", ResourceClassType = "RESOURCECLASS_STRATEGIC"}
+GameInfo.Resources[8] = {ResourceType = "RESOURCE_WINE", ResourceClassType = "RESOURCECLASS_LUXURY"}
+GameInfo.Resources[9] = {ResourceType = "RESOURCE_IRON", ResourceClassType = "RESOURCECLASS_STRATEGIC"}
+GameInfo.Improvements.IMPROVEMENT_PLANTATION = {ImprovementType = "IMPROVEMENT_PLANTATION", Index = 4}
+GameInfo.Improvements.IMPROVEMENT_LUMBER_MILL = {ImprovementType = "IMPROVEMENT_LUMBER_MILL", Index = 3}
+GameInfo.Resources[10] = {ResourceType = "RESOURCE_OIL", ResourceClassType = "RESOURCECLASS_STRATEGIC"}
+GameInfo.Improvements.IMPROVEMENT_OIL_WELL = {ImprovementType = "IMPROVEMENT_OIL_WELL", Index = 5}
+GameInfo.Improvements.IMPROVEMENT_OFFSHORE_OIL_RIG = {ImprovementType = "IMPROVEMENT_OFFSHORE_OIL_RIG", Index = 6}
+GameInfo.Features[0] = {FeatureType = "FEATURE_FOREST"}
+AMT = {[0] = 10, [9] = 3}
+CAP = 10
+Players[0].GetResources = function() return {
+    IsResourceVisible = function(_, r) return r ~= 7 end,
+    GetResourceAmount = function(_, r) return AMT[r] or 0 end,
+    GetResourceStockpileCap = function(_, r) return CAP end,
+} end
+"""
+
+
+def _scan(setup: str) -> list[str]:
+    lua, lines = _runtime()
+    lua.execute(SUGGEST_PRELUDE + setup)
+    lua.execute(lq.build_builder_tasks_query())
+    return [ln for ln in lines if ln.startswith("TASK|")]
+
+
+def test_unrevealed_resource_gets_no_task_or_generic_suggestion():
+    tasks = _scan(
+        """
+        local a = AddCity(1, "Aquileia", 0, 0)
+        AddPlot(1, 0, {city = a, res = 7})  -- hidden aluminum on flat grass: no farm
+        AddPlot(2, 0, {city = a, res = 9})  -- visible iron
+        """
+    )
+    assert not any("|1,0|" in t for t in tasks)
+    assert "TASK|urgent|2,0|IMPROVEMENT_MINE|IRON|strategic|Aquileia|-1|999" in tasks
+
+
+def test_mines_only_on_bare_hills():
+    tasks = _scan(
+        """
+        local a = AddCity(1, "Aquileia", 0, 0)
+        AddPlot(1, 0, {city = a})  -- forested hill: lumber mill, not a mine
+        AddPlot(2, 0, {city = a})  -- bare hill: mine
+        AddPlot(3, 0, {city = a})  -- flat grass: farm, not a mine
+        local fh = Map.GetPlot(1, 0)
+        fh.IsHills = function() return true end
+        fh.GetFeatureType = function() return 0 end
+        Map.GetPlot(2, 0).IsHills = function() return true end
+        """
+    )
+    assert "TASK|normal|1,0|IMPROVEMENT_LUMBER_MILL||none|Aquileia|-1|999" in tasks
+    assert "TASK|normal|2,0|IMPROVEMENT_MINE||none|Aquileia|-1|999" in tasks
+    assert "TASK|normal|3,0|IMPROVEMENT_FARM||none|Aquileia|-1|999" in tasks
+    assert not any("MINE" in t and "|1,0|" in t for t in tasks)
+    assert not any("MINE" in t and "|3,0|" in t for t in tasks)
+
+
+def test_strategic_at_stockpile_cap_gets_no_task():
+    tasks = _scan(
+        """
+        local a = AddCity(1, "Aquileia", 0, 0)
+        AddPlot(1, 0, {city = a, res = 0})  -- uranium, stock 10/10
+        AddPlot(2, 0, {city = a, res = 8})  -- wine: the cap rule is strategic only
+        AddPlot(3, 0, {city = a, res = 9})  -- iron, stock 3/10
+        """
+    )
+    assert not any("|1,0|" in t for t in tasks)
+    assert "TASK|high|2,0|IMPROVEMENT_PLANTATION|WINE|luxury|Aquileia|-1|999" in tasks
+    assert "TASK|urgent|3,0|IMPROVEMENT_MINE|IRON|strategic|Aquileia|-1|999" in tasks
+
+
+def _scan_all(setup: str) -> list[str]:
+    lua, lines = _runtime()
+    lua.execute(SUGGEST_PRELUDE + setup)
+    lua.execute(lq.build_builder_tasks_query())
+    return lines
+
+
+def test_oil_scan_emits_alternatives_and_skips_a_locked_well():
+    lines = _scan_all(
+        """
+        local a = AddCity(1, "Aquileia", 0, 0)
+        AddPlot(1, 0, {city = a, res = 10})
+        GameInfo.Improvements.IMPROVEMENT_OIL_WELL.PrereqTech = "TECH_MINING"
+        Players[0].GetTechs = function() return {HasTech = function(_, i) return i ~= 3 end} end
+        """
+    )
+    assert "TASK|urgent|1,0|IMPROVEMENT_OFFSHORE_OIL_RIG|OIL|strategic|Aquileia|-1|999" in lines
+    assert "ALT|OIL|IMPROVEMENT_OFFSHORE_OIL_RIG" in lines
+    lines = _scan_all('local a = AddCity(1, "Aquileia", 0, 0) AddPlot(1, 0, {city = a, res = 10})')
+    assert "TASK|urgent|1,0|IMPROVEMENT_OIL_WELL|OIL|strategic|Aquileia|-1|999" in lines
+
+
+def test_placement_query_verdicts_in_gamecore_world():
+    lua, lines = _runtime()
+    lua.execute(
+        """
+        Players[0].GetTeam = function() return 0 end
+        GameInfo.Improvements.IMPROVEMENT_OIL_WELL = {ImprovementType = "IMPROVEMENT_OIL_WELL", Index = 5}
+        GameInfo.Improvements.IMPROVEMENT_OFFSHORE_OIL_RIG = {ImprovementType = "IMPROVEMENT_OFFSHORE_OIL_RIG", Index = 6}
+        AddPlot(1, 0, {}) AddPlot(2, 0, {}) AddPlot(3, 0, {})
+        ImprovementBuilder = {CanHaveImprovement = function(plot, idx)
+            if idx == 5 then return false end
+            if idx == 2 then
+                if plot:GetIndex() == 2 then return false end
+                error("boom")
+            end
+            return true
+        end}
+        """
+    )
+    lua.execute(
+        lq.build_placement_check_query(
+            [
+                (1, 0, ["IMPROVEMENT_OIL_WELL", "IMPROVEMENT_OFFSHORE_OIL_RIG"]),
+                (2, 0, ["IMPROVEMENT_FARM"]),
+                (3, 0, ["IMPROVEMENT_FARM"]),
+            ]
+        )
+    )
+    assert [ln for ln in lines if ln.startswith("PLACE|")] == [
+        "PLACE|1|0|IMPROVEMENT_OFFSHORE_OIL_RIG",
+        "PLACE|2|0|NONE",
+        "PLACE|3|0|?",
+    ]
+    assert lines[-1] == "---END---"  # the GameCore read stops at this sentinel
+    assert lq.parse_placement_check(lines) == {
+        (1, 0): "IMPROVEMENT_OFFSHORE_OIL_RIG",
+        (2, 0): "NONE",
+        (3, 0): "?",
+    }
+    # No ImprovementBuilder (InGame): every verdict is unknown
+    lua, lines = _runtime()
+    lua.execute("Players[0].GetTeam = function() return 0 end")
+    lua.execute(lq.build_placement_check_query([(1, 0, ["IMPROVEMENT_FARM"])]))
+    assert "PLACE|1|0|?" in lines
+
+
+def test_alternatives_parser_keeps_only_alt_lines():
+    alts = lq.parse_resource_alternatives(["ALT|OIL|IMPROVEMENT_OFFSHORE_OIL_RIG", "junk", "ALT|X"])
+    assert alts == {"OIL": ["IMPROVEMENT_OFFSHORE_OIL_RIG"]}
+
+
+class _PlaceConn:
+    """Builder scan (InGame) and placement check (GameCore) with fixed lines."""
+
+    def __init__(self, scan_lines, place_lines=(), read_error=False):
+        self.scan_lines = list(scan_lines)
+        self.place_lines = list(place_lines)
+        self.read_error = read_error
+        self.reads: list[str] = []
+
+    async def execute_write(self, lua: str, timeout: float = 5.0):
+        if lua == lq.build_builder_tasks_query():
+            return self.scan_lines
+        return []
+
+    async def execute_read(self, lua: str, timeout: float = 5.0):
+        self.reads.append(lua)
+        if self.read_error:
+            raise RuntimeError("gamecore down")
+        return self.place_lines
+
+
+FARM_IRON = [
+    "TASK|normal|0,1|IMPROVEMENT_FARM||none|Aquileia|-1|999",
+    "TASK|urgent|3,0|IMPROVEMENT_MINE|IRON|strategic|Aquileia|-1|999",
+]
+
+
+def _placed(conn):
+    tasks, _ = asyncio.run(GameState(conn).get_builder_tasks())  # type: ignore[arg-type]
+    return tasks
+
+
+def test_placement_drops_tasks_the_game_refuses():
+    conn = _PlaceConn(FARM_IRON, ["PLACE|0|1|IMPROVEMENT_FARM", "PLACE|3|0|NONE"])
+    tasks = _placed(conn)
+    assert [(t.x, t.y, t.improvement) for t in tasks] == [(0, 1, "IMPROVEMENT_FARM")]
+
+
+def test_placement_swaps_oil_well_for_offshore_rig():
+    conn = _PlaceConn(
+        [
+            "TASK|urgent|1,0|IMPROVEMENT_OIL_WELL|OIL|strategic|Aquileia|-1|999",
+            "ALT|OIL|IMPROVEMENT_OFFSHORE_OIL_RIG",
+        ],
+        ["PLACE|1|0|IMPROVEMENT_OFFSHORE_OIL_RIG"],
+    )
+    tasks = _placed(conn)
+    assert [t.improvement for t in tasks] == ["IMPROVEMENT_OFFSHORE_OIL_RIG"]
+    assert '"IMPROVEMENT_OIL_WELL","IMPROVEMENT_OFFSHORE_OIL_RIG"' in conn.reads[0]
+
+
+def test_unknown_or_missing_verdicts_keep_tasks():
+    conn = _PlaceConn(FARM_IRON, ["PLACE|0|1|?"])  # the iron tile has no verdict line
+    tasks = _placed(conn)
+    assert [t.improvement for t in tasks] == ["IMPROVEMENT_FARM", "IMPROVEMENT_MINE"]
+
+
+def test_repairs_and_unworkable_tasks_are_not_checked():
+    conn = _PlaceConn(
+        [
+            "TASK|urgent|2,0|REPAIR|MINE|pillaged|Aquileia|-1|999",
+            "TASK|archaeology|4,0|ARCHAEOLOGIST|SHIPWRECK|artifact|Aquileia|-1|999",
+            "TASK|flooded|5,0|IMPROVEMENT_MINE|COAL|strategic|Aquileia|-1|999",
+        ]
+    )
+    assert len(_placed(conn)) == 3
+    assert conn.reads == []
+
+
+def test_failed_placement_query_keeps_tasks_and_logs(caplog):
+    conn = _PlaceConn(FARM_IRON, read_error=True)
+    with caplog.at_level(logging.WARNING):
+        tasks = _placed(conn)
+    assert [t.improvement for t in tasks] == ["IMPROVEMENT_FARM", "IMPROVEMENT_MINE"]
+    assert "Placement check failed" in caplog.text
+
+
+def test_placement_is_one_extra_round_trip():
+    conn = _PlaceConn(
+        FARM_IRON + ["TASK|high|2,0|IMPROVEMENT_PLANTATION|WINE|luxury|Aquileia|-1|999"],
+        ["PLACE|0|1|IMPROVEMENT_FARM", "PLACE|3|0|IMPROVEMENT_MINE", "PLACE|2|0|NONE"],
+    )
+    _placed(conn)
+    assert len(conn.reads) == 1
+
+
+class _TaskConn:
+    """Answers the builder scan and the city status query with fixed lines."""
+
+    def __init__(self, status_lines, status_error=False):
+        self.status_lines = status_lines
+        self.status_error = status_error
+
+    async def execute_write(self, lua: str, timeout: float = 5.0):
+        if lua == lq.build_builder_tasks_query():
+            return AMEN_TASK_LINES
+        if self.status_error:
+            raise RuntimeError("status query failed")
+        return self.status_lines
+
+    async def execute_read(self, lua: str, timeout: float = 5.0):
+        return []  # no PLACE lines: every task is kept
+
+
+AMEN_TASK_LINES = [
+    "TASK|high|3,0|IMPROVEMENT_PLANTATION|WINE|luxury|Aquileia|10|2",
+    "TASK|urgent|4,0|IMPROVEMENT_MINE|URANIUM|strategic|Aquileia|10|3",
+    "TASK|normal|5,0|IMPROVEMENT_FARM||none|Aquileia|10|4",
+    "BUILDER|10|10|3,1|3|2.0",
+]
+SHORT_A = "CITYSTAT|1|2|5|||0|0|1|0|0||"  # 2 of 5 amenities
+SHORT_B = "CITYSTAT|2|1|4|||0|0|1|0|0||"  # 1 of 4
+MET = "CITYSTAT|3|6|5|||0|0|1|0|0||"  # 6 of 5
+
+
+def _tasks_for(conn):
+    return asyncio.run(GameState(conn).get_builder_tasks())  # type: ignore[arg-type]
+
+
+def test_luxuries_jump_the_queue_when_two_cities_short():
+    tasks, _ = _tasks_for(_TaskConn([SHORT_A, SHORT_B, MET]))
+    assert {t.resource: t.priority for t in tasks} == {
+        "WINE": "amenity",
+        "URANIUM": "urgent",
+        "": "normal",
+    }
+
+
+def test_one_short_city_keeps_priorities():
+    tasks, _ = _tasks_for(_TaskConn([SHORT_A, MET]))
+    assert {t.resource: t.priority for t in tasks}["WINE"] == "high"
+
+
+def test_unreadable_status_keeps_priorities():
+    tasks, _ = _tasks_for(_TaskConn([], status_error=True))
+    assert {t.resource: t.priority for t in tasks}["WINE"] == "high"
+
+
+def test_narrate_puts_luxuries_first_under_their_header():
+    tasks, builders = _tasks_for(_TaskConn([SHORT_A, SHORT_B, MET]))
+    out = narrate_builder_tasks(tasks, builders)
+    assert out.index("LUXURIES FIRST") < out.index("URGENT:")
+    assert out.index("LUXURIES FIRST") < out.index("(3,0): WINE+")
+    assert "build PLANTATION" in out
 
 
 # ---------------------------------------------------------------------------

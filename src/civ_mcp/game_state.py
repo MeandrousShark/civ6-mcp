@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Luxury builder tasks go first when this many cities are below amenity need
+AMENITY_FIRST_CITIES = 2
+
 
 @dataclass(frozen=True)
 class QueueRisk:
@@ -57,7 +60,10 @@ class GameState:
             None  # guard against double-write per turn
         )
         self._end_turn_blocked: bool = False  # last end_turn hit a blocker (diplo/WC)
+        self._known_unit_ids: set[int] | None = None  # our unit ids before the last ACTION_ENDTURN
+        self._pending_unit_ids: set[int] | None = None  # same, staged for an in-flight ACTION_ENDTURN
         self._pending_end_turn: bool = False  # ACTION_ENDTURN already in flight
+        self._snapshot_turn_start: dict | None = None  # daemon snapshot's builder baseline
         self._war_cleanup_task: asyncio.Task | None = None
         self._war_cleanup_player: int | None = None
         self._pending_end_turn_from: int | None = (
@@ -176,7 +182,55 @@ class GameState:
         self,
     ) -> tuple[list[lq.BuilderTask], list[lq.BuilderInfo]]:
         lines = await self.conn.execute_write(lq.build_builder_tasks_query())
-        return lq.parse_builder_tasks(lines)
+        tasks, builders = lq.parse_builder_tasks(lines)
+        tasks = await self._apply_placement(tasks, lq.parse_resource_alternatives(lines))
+        if any(t.resource_class == "luxury" for t in tasks):
+            try:
+                status = lq.parse_city_status(
+                    await self.conn.execute_write(lq.build_city_status_query())
+                )
+            except Exception:
+                log.debug("City status query failed for builder tasks", exc_info=True)
+                status = {}
+            short = sum(1 for s in status.values() if lq.amenity_shortfall(s) > 0)
+            if short >= AMENITY_FIRST_CITIES:
+                for t in tasks:
+                    if t.resource_class == "luxury" and t.priority not in lq.UNWORKABLE_PRIORITIES:
+                        t.priority = "amenity"
+        return tasks, builders
+
+    async def _apply_placement(
+        self, tasks: list[lq.BuilderTask], alts: dict[str, list[str]]
+    ) -> list[lq.BuilderTask]:
+        """Drop or swap improvement tasks the game refuses (one GameCore call).
+
+        Candidates per task: its improvement, then the tech-ready alternatives for
+        its resource. A verdict of ? (or no verdict) keeps the task unchanged.
+        """
+        cands: list[tuple[int, int, list[str]]] = []
+        for t in tasks:
+            if t.priority in lq.UNWORKABLE_PRIORITIES or not t.improvement.startswith("IMPROVEMENT_"):
+                continue
+            extra = [a for a in alts.get(t.resource, []) if a != t.improvement]
+            cands.append((t.x, t.y, [t.improvement, *extra]))
+        if not cands:
+            return tasks
+        try:
+            verdicts = lq.parse_placement_check(
+                await self.conn.execute_read(lq.build_placement_check_query(cands))
+            )
+        except Exception:
+            log.warning("Placement check failed; builder tasks unfiltered", exc_info=True)
+            return tasks
+        kept: list[lq.BuilderTask] = []
+        for t in tasks:
+            verdict = verdicts.get((t.x, t.y), "?")
+            if verdict == "NONE":
+                continue
+            if verdict not in ("?", t.improvement):
+                t.improvement = verdict
+            kept.append(t)
+        return kept
 
     async def get_spies(self) -> list[lq.SpyInfo]:
         return (await self.get_spies_with_capacity())[0]
@@ -719,12 +773,44 @@ class GameState:
         lines = await self.conn.execute_read(lua)
         return _action_result(lines)
 
-    async def skip_remaining_units(self, exclude_ids: str = "") -> str:
+    async def skip_remaining_units(
+        self, exclude_ids: str = "", allow_new: bool = False
+    ) -> str:
         """Fortify/skip units with moves left, leaving exclude_ids alone.
 
         exclude_ids: comma-separated unit ids (the ones get_units shows).
+        allow_new: skip military units built since the last end_turn too.
         """
         excluded = _parse_id_list(exclude_ids, "exclude_ids")
+        # Ids staged before ACTION_ENDTURN are the right baseline even if the
+        # turn advanced outside end_turn (a special session resuming it).
+        # An empty set is a failed read, so it falls back.
+        known = self._pending_unit_ids or self._known_unit_ids
+        if not allow_new and known is not None:
+            try:
+                units = lq.parse_our_units(
+                    await self.conn.execute_write(lq.build_our_units_list())
+                )
+            except Exception:
+                log.debug("New-unit check failed", exc_info=True)
+                units = []
+            fresh = [
+                u
+                for u in units
+                if u.military
+                and u.moves > 0
+                and u.full_moves
+                and u.awake
+                and u.x != -9999
+                and u.unit_id not in known
+                and u.unit_id not in excluded
+            ]
+            if fresh:
+                listed = ", ".join(f"{u.unit_id} {u.unit_type} ({u.x},{u.y})" for u in fresh)
+                return (
+                    f"Refused: new military unit(s) not given orders yet (full moves): {listed}. "
+                    "Give them orders, pass their ids in exclude_ids, or call with allow_new=true."
+                )
         # First try to fortify/heal combat units (InGame context)
         fortify_result = ""
         try:
@@ -1943,8 +2029,8 @@ class GameState:
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
-    async def spread_religion(self, unit_index: int) -> str:
-        lua = lq.build_spread_religion(unit_index)
+    async def spread_religion(self, unit_index: int, allow_last: bool = False) -> str:
+        lua = lq.build_spread_religion(unit_index, allow_last)
         lines = await self.conn.execute_write(lua)
         return _action_result(lines)
 
@@ -1966,7 +2052,18 @@ class GameState:
     async def get_world_congress(self) -> lq.WorldCongressStatus:
         lua = lq.build_world_congress_query()
         lines = await self.conn.execute_write(lua)
-        return lq.parse_world_congress_response(lines)
+        status = lq.parse_world_congress_response(lines)
+        # Rival favor only matters for the vote that is coming or open. It is
+        # optional sizing, so a failure must not fail the status (the end_turn gate
+        # would then skip its check).
+        if status.is_in_session or status.turns_until_next == 0:
+            try:
+                status.rival_favor = lq.parse_wc_rival_favor(
+                    await self.conn.execute_write(lq.build_wc_rival_favor_query())
+                )
+            except Exception:
+                log.warning("World Congress rival favor query failed", exc_info=True)
+        return status
 
     async def vote_world_congress(
         self, resolution_hash: int, option: int, target_index: int, num_votes: int
@@ -1984,25 +2081,60 @@ class GameState:
         """Store agent voting preferences and register WC event handler.
 
         If the session is already in progress the handler would never fire,
-        so the votes are cast right away instead.
+        so the votes are cast right away instead. During a session, a hash that
+        names a last-session row (IsNew false) is refused and nothing is
+        registered. Before a session that row is accepted with a warning, since
+        the gate needs a handler registered before the session opens.
         """
-        lua = lq.build_register_wc_voter(votes=votes)
-        lines = await self.conn.execute_write(lua)
+        lines = await self.conn.execute_write(lq.build_register_wc_voter(votes=votes))
+        refused, stale, unmatched = lq.parse_wc_vote_check(lines)
+        if refused:
+            names = "; ".join(f"resolution {h} ({n})" for h, n in refused)
+            verb = "is" if len(refused) == 1 else "are"
+            return (
+                f"Refused: {names} {verb} last session's result (IsNew=false), not on "
+                "the coming agenda. Read get_world_congress again once the session's "
+                "agenda is out."
+            )
         result = _action_result(lines)
         if result.startswith("Error"):
             return result
-        now = await self.cast_wc_votes_now()
+        # An explicit queue in session may re-vote if our earlier submit never resolved it
+        now = await self.cast_wc_votes_now(allow_recast=True)
         if now.startswith("WC_VOTES_CAST"):
-            return (
+            result = (
                 f"{now} (the session was already in progress, so the votes were "
                 "cast now and the congress resumed)"
             )
-        if now == "WC_SPECIAL_SESSION":
-            return (
+        elif now == "WC_NO_MATCH":
+            result = (
+                f"{result}\nNothing was cast: none of the queued hashes is on this "
+                "session's agenda. The session is still open: read get_world_congress "
+                "and call queue_wc_votes again with this session's hashes."
+            )
+        elif now.startswith("WC_BAD_TARGET"):
+            parts = now.split("|")[1:]
+            pairs = ", ".join(f"resolution {h} target {v!r}" for h, v in zip(parts[::2], parts[1::2]))
+            result = (
+                f"{result}\nNothing was cast: unknown target for {pairs}. Use the "
+                "[target=N] number get_world_congress shows (player id for player "
+                "targets, 0-based index otherwise). The session is still open: call "
+                "queue_wc_votes again."
+            )
+        elif now == "WC_SPECIAL_SESSION":
+            result = (
                 f"{result}\nNote: a special session (proposals) is in progress; "
                 "queued resolution votes don't cover it."
             )
-        return result
+        warnings = [
+            f"Warning: resolution {h} ({n}) is last session's row; the vote only counts "
+            "if the same resolution is on the new agenda."
+            for h, n in stale
+        ] + [
+            f"Warning: resolution hash {h} is on no current resolution, so its vote is ignored."
+            for h in unmatched
+        ]
+        return "\n".join([result, *warnings])
 
     async def vote_special_session(
         self, votes: list[dict], confirm_war: bool = False, submit: bool = True
@@ -2054,13 +2186,20 @@ class GameState:
             )
         return msg + f" Turn {state['turn']}. Call end_turn() to continue."
 
-    async def cast_wc_votes_now(self) -> str:
+    async def cast_wc_votes_now(self, allow_recast: bool = False) -> str:
         """Cast queued World Congress votes if a session is open right now.
 
         Returns ``WC_VOTES_CAST|resolutions|favor_spent`` or one of
-        WC_ALREADY_VOTED, WC_NO_VOTER, WC_NOT_IN_PROGRESS, WC_SPECIAL_SESSION.
+        WC_ALREADY_VOTED, WC_NO_VOTER, WC_NOT_IN_PROGRESS, WC_SPECIAL_SESSION,
+        WC_NO_MATCH (queued hashes match no resolution), or
+        ``WC_BAD_TARGET|hash|value[|hash|value...]`` (a target is not on its
+        resolution). In the last two nothing was cast and the session is still open.
+        allow_recast: vote again when we already voted but the session is still open.
         """
-        lines = await self.conn.execute_write(lq.build_cast_wc_votes_now())
+        lines = await self.conn.execute_write(lq.build_cast_wc_votes_now(allow_recast))
+        bad = [line[len("WC_BAD_TARGET|") :] for line in lines if line.startswith("WC_BAD_TARGET|")]
+        if bad:
+            return "WC_BAD_TARGET|" + "|".join(bad)
         for line in lines:
             if line.startswith("OK:WC_VOTES_CAST"):
                 return line[3:]
@@ -2069,9 +2208,28 @@ class GameState:
                 "WC_NO_VOTER",
                 "WC_NOT_IN_PROGRESS",
                 "WC_SPECIAL_SESSION",
+                "WC_NO_MATCH",
             ):
                 return line
         return _action_result(lines)
+
+    async def wc_session_state(self) -> tuple[bool, bool] | None:
+        """(in the regular session stage, we voted this turn), or None if unreadable."""
+        try:
+            lines = await self.conn.execute_write(lq.build_wc_session_probe())
+        except Exception:
+            log.debug("WC session state probe failed", exc_info=True)
+            return None
+        for line in lines:
+            if line.startswith("WC_SESSION_STATE|"):
+                parts = line.split("|")
+                if len(parts) == 3:
+                    return parts[1] == "1", parts[2] == "1"
+        return None
+
+    async def resume_world_congress(self) -> None:
+        """Send ACTION_ENDTURN to move a voted session on (the popup's OnAccept does this)."""
+        await self.conn.execute_write(lq.build_wc_resume())
 
     # ------------------------------------------------------------------
     # City yield focus (InGame context)
@@ -2730,6 +2888,13 @@ class GameState:
         # Keep bounded
         if len(self._save_load_history) > 50:
             self._save_load_history = self._save_load_history[-50:]
+        self.forget_turn_state()
+
+    def forget_turn_state(self) -> None:
+        """Drop per-turn records (known and pending unit ids, the builder baseline) after a load or restart."""
+        self._known_unit_ids = None
+        self._pending_unit_ids = None
+        self._snapshot_turn_start = None
 
     async def execute_lua(self, code: str, context: str = "gamecore") -> str:
         """Escape hatch: run arbitrary Lua code."""

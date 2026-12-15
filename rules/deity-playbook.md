@@ -190,6 +190,25 @@ those buildings for every type.
 - Flanking (+2 per extra adjacent friendly melee unit, melee attacks only) and
   support (+2 per adjacent friendly when defending vs melee) only exist for a player
   who has the Military Tradition civic.
+- Melee from a tile on the same river bank as the target: across a river the
+  defender gets +5 (T69 Rome, 41 damage instead of ~55). Find the right tiles with
+  `Map.GetPlot(tx,ty):IsRiverCrossingToPlot(Map.GetAdjacentPlot(tx,ty,d))`, d=0..5.
+- Ranged units under ~50 HP end the turn out of enemy reach, never on open ground
+  next to an enemy (T56 Rome, a 36 HP archer died to a skirmisher). If it can't
+  retreat after shooting, don't shoot.
+- Melee facing crossbows/archers: take Tortoise (+10 vs ranged) as the next
+  promotion before the push (T67 Rome, Tarsus).
+- Iron is scarce early: upgrading a Warrior to a Swordsman (or the civ's unique,
+  e.g. Legion) costs ~5-6 iron + gold vs 10 iron for a new unit.
+- Naval melee (Galley, Caravel):
+  - Can capture coastal cities, so bring one against a coastal target for a second
+    attack direction (T67 Rome). Check the water route with
+    `UnitManager.GetMoveToPath`: galleys can't enter ocean, and the city itself
+    blocks coastal paths (T82, a galley route wrapped 6 tiles around).
+  - Can't attack land units, even on coastal tiles (T105). Only naval ranged
+    (Quadrireme, Frigate) hits land.
+  - Usually the fastest unit of its era: good for exploring and meeting civs.
+    Upgrading an old galley is far cheaper than buying a new ship (240g vs 640g).
 - Pillage (costs 3 moves): only farms, fishing boats and similar food tiles heal
   (+50 HP). Mines/lumber mills give 50 gold; quarries, pastures, plantations and
   camps give 25 faith. Districts: Campus/IZ science, Holy Site faith, Theater
@@ -201,7 +220,14 @@ those buildings for every type.
     Ancient and Medieval, not Renaissance.
   - Order each turn: siege, then ranged, then melee. Hit the walls every turn; they
     start repairing after 3 turns without an attack.
-  - Occupy or zone all 6 tiles around the city so the garrison can't heal.
+  - Occupy or zone all 6 tiles around the city so the garrison can't heal. Ranged
+    and siege units have no zone of control and only cover their own tile; check
+    with `siege_ring_gaps` (`civ_mcp.scripting.helpers`) before ending a siege
+    turn (T82 Rome, one unzoned hill let Tarsus heal 184 -> 200).
+  - Any unit under ~60 HP ends 3+ tiles from every walled enemy city, not just the
+    target (T82 and T85 Rome, a 48 HP Onager was shot dead 2 tiles out).
+  - Pillaging needs moves left over, so a 2-move unit can't step onto a farm and
+    pillage the same turn.
   - Only melee units capture. Bring a melee unit with moves left to the final hit.
 - War cost: a formal war (denounce, then wait 5 turns) costs 2/3 the grievances of a
   surprise war; razing costs 3x keeping. Keep captured cities and garrison them
@@ -268,6 +294,8 @@ promotions unlock by era (Medieval, Industrial, Atomic) and can't be assigned to
 - Diplomatic: 20 DVP. The AI votes against the leader; save favor for decisive votes.
   - Voting for the winning option and target gives +1 DVP.
   - DVP resolution: Option A gives the target +2, Option B -2.
+  - Border Control Treaty: 2 votes on A for yourself (districts become culture bombs).
+    The AI splits targets, so 2 votes usually wins (user tip, T147 India).
   - **Trigger:** if the AI bloc will strip you (B on you) and you can't outvote it,
     vote B on yourself too. You lose 2 and gain 1 for being on the winning side, so
     -1 instead of -2.
